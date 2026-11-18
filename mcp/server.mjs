@@ -1,7 +1,18 @@
-import { readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+
+import {
+  availabilityKey,
+  decodeCursor,
+  expandStoryboardRef,
+  formatFrameMeta,
+  formatPostAck,
+  formatTickCompact,
+  mergeTicks
+} from './tick-compact.mjs';
 
 const MCP_ROOT = dirname(fileURLToPath(import.meta.url));
 const WATCH_SKILL_URI = 'open-watch-cinema://skills/watch-together';
@@ -26,11 +37,50 @@ const DEFAULT_URLS = [
 let cachedBaseUrl = null;
 let cacheExpiresAt = 0;
 
+// Catch-up: one tool call drains the spoiler-gated backlog in several /ai-tick steps.
+const TICK_DEFAULT_MAX_ADVANCE_MS = 60_000;
+const TICK_CATCHUP_MAX_CALLS = 6;
+const TICK_CATCHUP_MAX_SPAN_MS = 5 * 60_000;
+const CURSOR_FILE = process.env.OPEN_WATCH_CINEMA_CURSOR_FILE
+  || join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'open-watch-cinema', 'mcp-cursors.json');
+const CURSOR_FILE_MAX_ENTRIES = 20;
+
+// Per {roomId, consumerName}: last cursors and last printed availability, so callers need not echo cursors.
+let tickSessions = null;
+// Short storyboard ids printed by consumed ticks → their exact ref and media time.
+const storyboardIds = new Map();
+
 function textResult(value, isError = false) {
   return {
-    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
     ...(isError ? { isError: true } : {})
   };
+}
+
+async function loadTickSessions() {
+  if (tickSessions) return tickSessions;
+  tickSessions = new Map();
+  try {
+    const saved = JSON.parse(await readFile(CURSOR_FILE, 'utf8'));
+    for (const [key, value] of Object.entries(saved || {})) tickSessions.set(key, value);
+  } catch {
+    // No saved cursors yet, or an unreadable file: start fresh.
+  }
+  return tickSessions;
+}
+
+async function saveTickSessions() {
+  try {
+    const entries = [...tickSessions.entries()]
+      .sort((left, right) => String(right[1].updatedAt).localeCompare(String(left[1].updatedAt)))
+      .slice(0, CURSOR_FILE_MAX_ENTRIES);
+    await mkdir(dirname(CURSOR_FILE), { recursive: true });
+    const temporary = `${CURSOR_FILE}.${process.pid}.tmp`;
+    await writeFile(temporary, JSON.stringify(Object.fromEntries(entries)));
+    await rename(temporary, CURSOR_FILE);
+  } catch (error) {
+    console.error('[open-watch-cinema-mcp] could not persist tick cursors', error?.message || error);
+  }
 }
 
 function requireObject(value, label = 'arguments') {
@@ -154,7 +204,7 @@ async function cinemaFrameResult(roomId, storyboardRef, mediaTimeMs) {
   return {
     mcpContent: [
       { type: 'image', data, mimeType },
-      { type: 'text', text: JSON.stringify(metadata || { roomId, storyboardRef, mediaTimeMs }, null, 2) }
+      { type: 'text', text: formatFrameMeta(metadata, { storyboardRef, mediaTimeMs }) }
     ]
   };
 }
@@ -237,7 +287,7 @@ const TOOLS = [
   },
   {
     name: 'open_watch_cinema_tick',
-    description: 'Poll one compact, spoiler-gated viewing increment containing playback state, new room messages, dialogue, selected storyboards, and compact motion events. Preserve and pass back the returned cursors on the next call. Set consumerName to the same AI name used when posting so self-authored messages are skipped without stalling the cursor. Use cinema_read_window only when a fuller inspection is needed.',
+    description: 'Poll the spoiler-gated viewing increment since your last tick, as compact text: a header line (range, playback state, flags, cur) then one time-sorted line per subtitle cue ("m:ss text"), room message ("m:ss name：text"), and selected storyboard ("m:ss [画面 reason id]"). One call catches up the whole backlog (up to 5 min). The adapter keeps your cursors per roomId + consumerName, so normally pass only roomId and consumerName; pass cursor (the "cur" value) only to resume after an adapter restart. Set consumerName to the same AI name used when posting so self-authored messages are skipped. Use cinema_read_window only when a fuller inspection is needed.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -247,6 +297,11 @@ const TOOLS = [
           minLength: 1,
           maxLength: 60,
           description: 'The connected AI’s stable display name in this cinema. Use the same name in cinema_post_message so self-authored echoes are omitted while the cursor still advances.'
+        },
+        cursor: {
+          type: 'string',
+          pattern: '^\\d+\\.\\d+\\.\\d+$',
+          description: 'Optional resume point: the "cur" value printed by an earlier tick (mediaMs.messageId.observationSequence). Overrides the adapter-held cursors.'
         },
         cursors: {
           type: 'object',
@@ -261,7 +316,7 @@ const TOOLS = [
           type: 'object',
           properties: {
             initialWindowMs: { type: 'integer', minimum: 1000, maximum: 60000, default: 15000 },
-            maxAdvanceMs: { type: 'integer', minimum: 1000, maximum: 60000, default: 20000 },
+            maxAdvanceMs: { type: 'integer', minimum: 1000, maximum: 60000, default: 60000 },
             maxMessages: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
             maxLiveObservations: { type: 'integer', minimum: 1, maximum: 200, default: 40 },
             maxStoryboards: { type: 'integer', minimum: 1, maximum: 12, default: 5 },
@@ -294,21 +349,26 @@ const TOOLS = [
   },
   {
     name: 'cinema_get_frame',
-    description: 'Fetch one spoiler-gated storyboard image selected by open_watch_cinema_tick. Use only a storyboardRef and mediaTimeMs returned by a consumed tick.',
+    description: 'Fetch one spoiler-gated storyboard image selected by open_watch_cinema_tick. Pass the storyboard id printed in a consumed tick (the id inside "[画面 reason id]"); mediaTimeMs is then optional. A full storyboardRef plus mediaTimeMs also works.',
     inputSchema: {
       type: 'object',
       properties: {
         roomId: { type: 'string', format: 'uuid' },
-        storyboardRef: { type: 'string', minLength: 1, maxLength: 500 },
+        storyboardRef: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 500,
+          description: 'Storyboard id from a consumed tick, e.g. chunk-0007-0044-2275500, or a full chunks/... ref.'
+        },
         mediaTimeMs: { type: 'integer', minimum: 0 }
       },
-      required: ['roomId', 'storyboardRef', 'mediaTimeMs'],
+      required: ['roomId', 'storyboardRef'],
       additionalProperties: false
     }
   },
   {
     name: 'cinema_post_message',
-    description: 'Post one timestamped AI message into the room message stream.',
+    description: 'Post one timestamped AI message into the room message stream. Returns a short ack: ok #messageId m:ss.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -340,6 +400,46 @@ const TOOLS = [
     }
   }
 ];
+
+async function compactTick(roomId, consumerName, cursorText, explicitCursors, limits) {
+  const sessions = await loadTickSessions();
+  const key = `${roomId}|${consumerName}`;
+  const session = sessions.get(key) || null;
+  let cursors;
+  if (cursorText !== undefined && cursorText !== null) cursors = decodeCursor(cursorText);
+  else if (Object.keys(explicitCursors).length > 0) cursors = explicitCursors;
+  else cursors = session?.cursors || {};
+
+  const ticks = [];
+  for (let call = 0; call < TICK_CATCHUP_MAX_CALLS; call += 1) {
+    const payload = await cinemaRequest(`/api/rooms/${encodeURIComponent(roomId)}/ai-tick`, {
+      method: 'POST',
+      body: JSON.stringify({ consumerName, cursors, limits })
+    });
+    const tick = payload.tick || payload;
+    ticks.push(tick);
+    const advanced = JSON.stringify(tick.cursors) !== JSON.stringify(cursors);
+    cursors = tick.cursors || cursors;
+    const spanMs = (tick.range?.toMs ?? 0) - (ticks[0].range?.fromMs ?? 0);
+    const behind = Boolean(tick.more?.media || tick.more?.messages);
+    if (!behind || !advanced || spanMs >= TICK_CATCHUP_MAX_SPAN_MS) break;
+  }
+
+  const merged = mergeTicks(ticks);
+  const currentAvailability = availabilityKey(merged);
+  const text = formatTickCompact(merged, {
+    showRoom: !session,
+    showAvailability: !session || session.availability !== currentAvailability,
+    storyboardIds
+  });
+  sessions.set(key, {
+    cursors: merged.cursors,
+    availability: currentAvailability,
+    updatedAt: new Date().toISOString()
+  });
+  await saveTickSessions();
+  return text;
+}
 
 async function callTool(name, rawArguments) {
   const args = requireObject(rawArguments || {});
@@ -413,14 +513,10 @@ async function callTool(name, rawArguments) {
           normalizedLimits[key] = requireInteger(limits[key], `limits.${key}`, rule);
         }
       }
-      return cinemaRequest(`/api/rooms/${encodeURIComponent(roomId)}/ai-tick`, {
-        method: 'POST',
-        body: JSON.stringify({
-          consumerName,
-          cursors: normalizedCursors,
-          limits: normalizedLimits
-        })
-      });
+      if (!Object.hasOwn(normalizedLimits, 'maxAdvanceMs')) {
+        normalizedLimits.maxAdvanceMs = TICK_DEFAULT_MAX_ADVANCE_MS;
+      }
+      return compactTick(roomId, consumerName, args.cursor, normalizedCursors, normalizedLimits);
     }
     case 'cinema_read_window': {
       const roomId = requireString(args.roomId, 'roomId', { max: 80 });
@@ -436,19 +532,27 @@ async function callTool(name, rawArguments) {
     }
     case 'cinema_get_frame': {
       const roomId = requireString(args.roomId, 'roomId', { max: 80 });
-      const storyboardRef = requireString(args.storyboardRef, 'storyboardRef', { max: 500 });
-      const mediaTimeMs = requireInteger(args.mediaTimeMs, 'mediaTimeMs');
-      return cinemaFrameResult(roomId, storyboardRef, mediaTimeMs);
+      const requestedRef = requireString(args.storyboardRef, 'storyboardRef', { max: 500 }).trim();
+      const known = storyboardIds.get(requestedRef);
+      const expanded = known || expandStoryboardRef(requestedRef);
+      const mediaTimeMs = args.mediaTimeMs === undefined || args.mediaTimeMs === null
+        ? expanded.mediaTimeMs
+        : requireInteger(args.mediaTimeMs, 'mediaTimeMs');
+      if (!Number.isSafeInteger(mediaTimeMs)) {
+        throw new TypeError('mediaTimeMs is required for this storyboard; use an id printed by a consumed tick.');
+      }
+      return cinemaFrameResult(roomId, expanded.storyboardRef, mediaTimeMs);
     }
     case 'cinema_post_message': {
       const roomId = requireString(args.roomId, 'roomId', { max: 80 });
       const content = requireString(args.content, 'content', { max: 800 });
       const mediaTimeMs = requireInteger(args.mediaTimeMs, 'mediaTimeMs');
       const senderName = requireString(args.senderName, 'senderName', { max: 60 });
-      return cinemaRequest(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+      const posted = await cinemaRequest(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
         method: 'POST',
         body: JSON.stringify({ senderName, senderKind: 'ai', content, mediaTimeMs })
       });
+      return formatPostAck(posted);
     }
     case 'cinema_end_room': {
       const roomId = requireString(args.roomId, 'roomId', { max: 80 });
@@ -476,7 +580,7 @@ async function handleRequest(message) {
           resources: { subscribe: false, listChanged: false }
         },
         serverInfo: SERVER_INFO,
-        instructions: `Read the AI viewing skill at ${WATCH_SKILL_URI}. Choose one stable display name for yourself in this cinema, or use the name the viewer gives you. Pass that exact name as consumerName on every open_watch_cinema_tick call and as senderName on every cinema_post_message call. Preserve returned cursors separately for this room and AI identity, then pass them back unchanged. Use cinema_get_frame only for storyboard entries returned by a consumed tick. Reply through cinema_post_message. Use cinema_read_window only for a bounded fuller inspection. Never infer dialogue, frames, or future plot beyond spoiler-gated responses.`
+        instructions: `Read the AI viewing skill at ${WATCH_SKILL_URI}. Choose one stable display name for yourself in this cinema, or use the name the viewer gives you. Pass that exact name as consumerName on every open_watch_cinema_tick call and as senderName on every cinema_post_message call. The adapter keeps tick cursors per room and AI identity, so a tick needs only roomId and consumerName; ticks arrive as compact text lines and one call catches up the backlog. Use cinema_get_frame only for storyboard ids returned by a consumed tick. Reply through cinema_post_message. Use cinema_read_window only for a bounded fuller inspection. Never infer dialogue, frames, or future plot beyond spoiler-gated responses.`
       }
     };
   }

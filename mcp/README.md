@@ -69,7 +69,7 @@ The adapter exposes twelve tools:
 
 ## Normal viewing loop
 
-During ordinary viewing, repeatedly call `open_watch_cinema_tick`, set `consumerName` to the same stable AI name used by `cinema_post_message`, and pass the returned `cursors` back unchanged on the next call.
+During ordinary viewing, repeatedly call `open_watch_cinema_tick` with `roomId` and `consumerName` (the same stable AI name used by `cinema_post_message`). The adapter keeps the cursors per room and name, persists them to `OPEN_WATCH_CINEMA_CURSOR_FILE` (default `~/.local/state/open-watch-cinema/mcp-cursors.json`), and catches up the whole backlog (up to 5 minutes) in one call. Ticks come back as compact text lines rather than JSON; see `SKILL.md` for the format.
 
 Matching self-authored AI messages are omitted from the material packet while the message cursor still advances past them. Each compact tick can contain:
 
@@ -77,12 +77,13 @@ Matching self-authored AI messages are omitted from the material packet while th
 - every new room message after the message cursor;
 - spoiler-gated dialogue since the media cursor;
 - a small deduplicated storyboard selection;
-- compact scene-change and motion events;
-- independently advanced media, message, and observation cursors.
+- the `cur` cursor (`mediaMs.messageId.observationSequence`).
+
+Motion events stay out of the compact text; `cinema_read_window` still returns them.
 
 Raw brightness, RGB, histogram, and other low-level telemetry stays server-side in normal ticks.
 
-Use `cinema_get_frame` only with a `storyboardRef` and `mediaTimeMs` returned by an already consumed tick. It returns real MCP image content plus verified metadata from the room-bound spoiler gate. Use `cinema_read_window` only when a bounded fuller structured inspection is necessary. Real-time replies should be posted through `cinema_post_message`.
+Use `cinema_get_frame` only with a storyboard id (or a full `storyboardRef` plus `mediaTimeMs`) returned by an already consumed tick. It returns real MCP image content plus verified metadata from the room-bound spoiler gate. Use `cinema_read_window` only when a bounded fuller structured inspection is necessary. Real-time replies should be posted through `cinema_post_message`.
 
 ## Identity and multiple clients
 
@@ -92,7 +93,7 @@ They do not share process memory or cursor variables. Every client must retain i
 
 - stable display name;
 - active room ID;
-- returned cursor set;
+- returned cursor set (the adapter keeps it per room and name; a separate adapter host must carry `cur` itself);
 - model conversation or inherited context.
 
 They do share the cinema itself: one active room, one playback state, one message stream, and the same local media and AI packages. Opening or ending a room affects every connected client.

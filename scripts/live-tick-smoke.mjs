@@ -86,13 +86,12 @@ function createMcpClient(child) {
   };
 }
 
-function toolPayload(response) {
+function toolText(response) {
   if (response.error) throw new Error(response.error.message);
   const text = response.result?.content?.find((item) => item.type === 'text')?.text;
   if (!text) throw new Error('MCP tool did not return text content.');
-  const payload = JSON.parse(text);
-  if (response.result.isError) throw new Error(payload.message || 'MCP tool failed.');
-  return payload;
+  if (response.result.isError) throw new Error(text);
+  return text;
 }
 
 try {
@@ -240,7 +239,8 @@ try {
     cwd: ROOT,
     env: {
       ...process.env,
-      OPEN_WATCH_CINEMA_URL: baseUrl
+      OPEN_WATCH_CINEMA_URL: baseUrl,
+      OPEN_WATCH_CINEMA_CURSOR_FILE: join(temporaryRoot, 'mcp-cursors.json')
     },
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe']
@@ -257,7 +257,7 @@ try {
   });
   mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
 
-  const first = toolPayload(await client.request('tools/call', {
+  const first = toolText(await client.request('tools/call', {
     name: 'open_watch_cinema_tick',
     arguments: {
       roomId: room.id,
@@ -272,54 +272,56 @@ try {
       }
     }
   }));
-  const second = toolPayload(await client.request('tools/call', {
+  // The adapter now holds the cursors: a follow-up call passes only roomId and consumerName.
+  const second = toolText(await client.request('tools/call', {
     name: 'open_watch_cinema_tick',
     arguments: {
       roomId: room.id,
-      consumerName: 'Elias',
-      cursors: first.tick.cursors
+      consumerName: 'Elias'
     }
   }));
 
-  const selectedStoryboard = first.tick.storyboards[0];
+  const storyboardMatch = /\[画面 \S+ (\S+)\]/.exec(first);
+  if (!storyboardMatch) throw new Error(`First tick did not deliver the selected storyboard.\n${first}`);
   const frameResponse = await client.request('tools/call', {
     name: 'cinema_get_frame',
     arguments: {
       roomId: room.id,
-      storyboardRef: selectedStoryboard.storyboardRef,
-      mediaTimeMs: selectedStoryboard.mediaTimeMs
+      storyboardRef: storyboardMatch[1]
     }
   });
   if (frameResponse.error || frameResponse.result?.isError) {
-    throw new Error('MCP frame tool returned an error.');
+    throw new Error(`MCP frame tool returned an error: ${JSON.stringify(frameResponse.result || frameResponse.error)}`);
   }
   const frameImage = frameResponse.result?.content?.find((item) => item.type === 'image');
   const frameMetadata = frameResponse.result?.content?.find((item) => item.type === 'text');
   if (frameImage?.mimeType !== 'image/jpeg' || !frameImage.data) {
     throw new Error('MCP frame tool did not return JPEG image content.');
   }
-  if (!frameMetadata?.text?.includes('scene.jpg')) {
+  if (!frameMetadata?.text?.includes('scene') || !frameMetadata.text.includes('0:07')) {
     throw new Error('MCP frame tool did not return verified storyboard metadata.');
   }
 
-  const serialized = JSON.stringify(first.tick);
-  for (const forbidden of ['brightness', 'averageRgb', 'histogramDistance', 'perceptualHash']) {
-    if (serialized.includes(`\"${forbidden}\"`)) {
-      throw new Error(`Compact tick leaked raw visual telemetry: ${forbidden}`);
+  for (const forbidden of ['brightness', 'averageRgb', 'histogramDistance', 'perceptualHash', '{']) {
+    if (first.includes(forbidden)) {
+      throw new Error(`Compact tick leaked raw data: ${forbidden}`);
     }
   }
-  if (first.tick.newMessages.length !== 2) throw new Error('First tick did not deliver both viewer messages.');
-  if (first.tick.cursors.messageId !== 3) throw new Error('First tick did not advance past the omitted self-authored message.');
-  if (first.tick.compacted.selfMessagesOmitted !== 1) throw new Error('First tick did not report the omitted self-authored message.');
-  if (first.tick.dialogueDelta.length !== 1) throw new Error('First compact tick did not deliver the first dialogue cue.');
-  if (first.tick.storyboards.length !== 1) throw new Error('First tick did not deliver the selected storyboard.');
-  if (!first.tick.more.media || first.tick.cursors.mediaMs >= first.tick.playback.playheadMs) {
-    throw new Error('Dense viewing material was not split into a bounded first increment.');
+  const firstLines = first.split('\n');
+  const header = firstLines.find((line) => line.startsWith('▶ '));
+  if (!header || !header.includes('0:05–0:20') || !header.includes('cur 20000.3.0')) {
+    throw new Error(`Catch-up tick did not drain the split backlog in one call.\n${first}`);
   }
-  if (second.tick.newMessages.length !== 0) throw new Error('Second tick replayed messages after cursor advancement.');
-  if (second.tick.dialogueDelta.length !== 1) throw new Error('Second tick did not deliver the remaining dialogue cue.');
-  if (second.tick.cursors.mediaMs !== 20_000 || second.tick.more.media) {
-    throw new Error('Second tick did not finish the remaining media increment.');
+  if (header.includes('还落后')) throw new Error('Catch-up tick still reports backlog.');
+  if (!first.includes('Sylvie：Did you notice that?') || !first.includes('Sylvie：And the second thing too.')) {
+    throw new Error('First tick did not deliver both viewer messages.');
+  }
+  if (first.includes('A prior AI reply')) throw new Error('First tick echoed the self-authored message.');
+  if (!first.includes('0:06 First timed line.') || !first.includes('0:15 Second timed line.')) {
+    throw new Error('First tick did not deliver both dialogue cues.');
+  }
+  if (second.split('\n').length !== 1 || !second.includes('cur 20000.3.0')) {
+    throw new Error(`Second tick replayed material after adapter-held cursor advancement.\n${second}`);
   }
 
   console.log(JSON.stringify({
@@ -327,23 +329,9 @@ try {
     apiVersion: health.apiVersion,
     mcpVersion: '0.5.0',
     roomId: room.id,
-    firstCounts: {
-      messages: first.tick.newMessages.length,
-      dialogue: first.tick.dialogueDelta.length,
-      storyboards: first.tick.storyboards.length,
-      motionEvents: first.tick.motionEvents.length
-    },
-    firstCursors: first.tick.cursors,
-    secondCounts: {
-      messages: second.tick.newMessages.length,
-      dialogue: second.tick.dialogueDelta.length,
-      storyboards: second.tick.storyboards.length,
-      motionEvents: second.tick.motionEvents.length
-    },
-    secondCursors: second.tick.cursors,
-    rawTelemetryOmitted: first.tick.compacted.rawVisualMetricsOmitted,
-    selfMessagesOmitted: first.tick.compacted.selfMessagesOmitted,
-    detailedWindowToolAvailable: first.tick.compacted.detailedWindowToolAvailable
+    first,
+    second,
+    frame: frameMetadata.text
   }, null, 2));
 } catch (error) {
   throw new Error([

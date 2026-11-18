@@ -130,7 +130,7 @@ node <项目文件夹>/mcp/server.mjs
 ### 可以直接复制给 AI 的话
 
 ```text
-请阅读这个项目的 mcp/README.md 和 mcp/SKILL.md，把 mcp/server.mjs 配置成一个本地 stdio MCP 服务器。你的影院显示名固定使用“这里填写名字”。连接后先检查 cinema_status、影片和当前房间；观影时持续调用 open_watch_cinema_tick，原样保存并回传每次返回的 cursors。需要看具体画面时，只对 tick 返回的 storyboard 调用 cinema_get_frame。发言使用同一个显示名和当前播放时间。不要擅自结束房间，也不要读取播放头之后的内容。
+请阅读这个项目的 mcp/README.md 和 mcp/SKILL.md，把 mcp/server.mjs 配置成一个本地 stdio MCP 服务器。你的影院显示名固定使用“这里填写名字”。连接后先检查 cinema_status、影片和当前房间；观影时持续调用 open_watch_cinema_tick（只需 roomId 和名字，游标由 MCP 适配器保存，一次调用会把落下的内容补齐）。需要看具体画面时，只对 tick 返回的画面编号调用 cinema_get_frame。发言使用同一个显示名和当前播放时间。不要擅自结束房间，也不要读取播放头之后的内容。
 ```
 
 AI 显示名不需要每次由人手动输入。持续运行的客户端会在每次工具调用时自动重复使用；API 程序也应该把名字保存在配置或会话状态里并自动填入。
