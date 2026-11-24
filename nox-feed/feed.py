@@ -165,14 +165,28 @@ class Feeder:
         if self.notes:
             out += self.notes
             self.notes = []
-        if subs:
+        # 新消化包一分钟里有 beats（一个镜头/动作节拍一条，带到秒的时间）：和台词按时间穿插成一条时间线，
+        # 跟台词一样按播放头放行（拍子开始的那一秒放过了才递），重看的部分不重复。
+        beats = [b for m in self.minutes for b in (m.get("beats") or []) if floor < b["t_ms"] <= hi]
+        if any(m.get("beats") for m in self.minutes):
+            items = [(t, 2, f"{C.clock(t)} 「{x}」") for t, x in merge_cues(subs)]
+            for b in beats:
+                items.append((b["t_ms"], 0, f"{C.clock(b['t_ms'])} {b['picture']}"))
+                if b.get("sound"):
+                    items.append((b["t_ms"], 1, f"{C.clock(b['t_ms'])} 声：{b['sound']}"))
+            if items:
+                out.append("时间线")
+                out += [x for _, _, x in sorted(items, key=lambda i: (i[0], i[1]))]
+        elif subs:
             out.append("台词")
             out += [f"{C.clock(t)} {x}" for t, x in merge_cues(subs)]
-        if mins:
+        old = [m for m in mins if not m.get("beats")]
+        if old:
             out.append("画面")
-            out += [f"{C.clock(m['start_ms'])} {m['picture']}" for m in mins]
+            out += [f"{C.clock(m['start_ms'])} {m['picture']}" for m in old]
             out.append("声音")
-            out += [f"{C.clock(m['start_ms'])} {m['sound']}" for m in mins]
+            out += [f"{C.clock(m['start_ms'])} {m['sound']}" for m in old]
+        if mins:
             pics = [m for m in mins if m.get("key_push") and m.get("key_ms", 0) <= hi]
             if pics:
                 out.append("图")

@@ -4,7 +4,7 @@
     cinema status                         房间、播放头、feed 在不在跑、消化包做了多少
     cinema say "……"                      以「阿夜」在当前播放头发一条弹幕（≤800 字）
     cinema shot [m:ss] [--around 2]       截原尺寸的图（不写时间就是播放头；--around N 前后各 N 秒再各一张），只截放过的
-    cinema digest <片名或 id> --cast-file cast.txt [--from 0 --to 10] [--workers 4]
+    cinema digest <片名或 id> --cast-file cast.txt [--from 0 --to 10] [--workers 4] [--redo]
     cinema feed start|stop|status|run     放映时把看过的几分钟递进门铃
 
 影院：OPEN_WATCH_CINEMA_URL（默认 http://127.0.0.1:24182，顺着隧道到她 Mac）。
@@ -107,7 +107,7 @@ def cmd_status(_a):
 def cmd_digest(a):
     import digest
     return digest.run(a.media, cast_text=a.cast or "", cast_file=a.cast_file, from_min=a.from_min,
-                      to_min=a.to_min, workers=a.workers, cutters=a.cutters)
+                      to_min=a.to_min, workers=a.workers, cutters=a.cutters, redo=a.redo)
 
 
 def cmd_feed(a):
@@ -143,6 +143,7 @@ def main(argv=None):
     s.add_argument("--to", dest="to_min", type=int, help="到第几分钟（不含；默认到片尾）")
     s.add_argument("--workers", type=int, default=4, help="同时问模型几个（默认 4）")
     s.add_argument("--cutters", type=int, default=2, help="同时转小样片几段（默认 2；隧道带宽是瓶颈）")
+    s.add_argument("--redo", action="store_true", help="做过的分钟也重做（关键帧沿用旧的）")
     s.set_defaults(fn=cmd_digest)
 
     import feed

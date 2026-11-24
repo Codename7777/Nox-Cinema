@@ -7,16 +7,16 @@
 怎么做（跑在 VPS 上，片子顺着隧道从她 Mac 上拉，隧道大约 1.4 MB/s，带宽是瓶颈）：
 1. 小样片（proxy）：每 10 分钟一段，转成 480p 的小 mp4（声音留着，双声道），存在消化包的 proxy/ 里，只转一次。
    同一遍里顺手每 2 秒存一张原尺寸的图（临时的），关键帧从里面挑，不用再回去拉片子。
-2. 每一分钟交给 Gemini 看（看的是视频本身，连声音），回 JSON {picture, sound, key_second}。
-   调模型只在 sense() 这一个函数里：现在走家里的传话筒（127.0.0.1:8901/sensory，OpenAI 格式，视频按 data URI 塞进去）；
-   以后 Nox-Sensory 有了看视频的命令（上传一次 + 按起止时间问），只改 sense()。
+2. 每一分钟交给 Gemini 看（看的是视频本身，连声音），一分钟一次请求，回 JSON
+   {beats: [{t, picture, sound?}], key_second}：一个镜头/动作节拍一条，时间精确到秒；声音只在变化时写。
+   调模型只在 sense() 这一个函数里：走 Nox-Sensory 的 ask（原生 Gemini，小样片上传一次、按起止时间问）。
 3. 关键帧：原尺寸存 keyframes/MMMM.jpg（留着）；偶数分钟另存一张 1280 宽的 push/MMMM.jpg，门铃递给我的是这张。
-4. 写进 minutes.jsonl，一分钟一行：{start_ms, end_ms, picture, sound, key_ms, key_full, key_push}。
+4. 写进 minutes.jsonl，一分钟一行：{start_ms, end_ms, beats: [{t_ms, picture, sound?}], picture, sound, key_ms, key_full, key_push}
+   （beats 的 t_ms 是影片里的绝对时间；picture / sound 是 beats 连起来的旧格式，留给只认旧字段的地方）。
    断了再跑会跳过已经写好的分钟（续跑）；传话筒出错会重试。
 
 提示词定死：只写这一分钟里看得见听得见的；不许用它对这部电影的了解（它认得片子，会剧透、会评论）。
 """
-import base64
 import json
 import math
 import os
@@ -26,13 +26,11 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import common as C
 
-RELAY = os.environ.get("NOX_SENSE_URL") or "http://127.0.0.1:8901/sensory/chat/completions"
+SENSORY = os.environ.get("NOX_SENSORY_BIN") or os.path.expanduser("~/Nox-Sensory/.venv/bin/cove-sensory-mcp")
 MODEL = os.environ.get("NOX_SENSE_MODEL") or "gemini-flash-latest"
 CHUNK_MIN = 10          # 小样片一段几分钟
 GRID_S = 2              # 原尺寸候选帧每几秒一张
@@ -60,86 +58,142 @@ def parse_cast(text):
 
 # ---------- 提示词 ----------
 
-PROMPT = """你在帮一位正在看电影的观众逐分钟做记录。这段视频是影片 {a}–{b} 这一分钟（视频第 0 秒 = 影片 {a}）。
+PROMPT = """你在帮一位正在看电影的观众逐分钟做记录。你看到的是影片 {a}–{b} 这一分钟。
+时间轴：这段视频属于一份小样片，小样片第 0 秒 = 影片 {c0}；这一分钟在小样片里是第 {s0}–{s1} 秒。下面说的“秒”都是小样片时间轴上的秒数（{s0}–{s1} 之间）。
 
 规则（必须遵守）：
 1. 只写这一分钟里看得见、听得见的东西。不要使用你对这部电影的任何了解：不提这一分钟以外的剧情，不解释人物动机或事件意义，不评价表演、镜头、配乐好坏。
 2. 认人：用下面演员表里的角色名（不写演员名）。拿不准就写“不确定”，或用外貌描述（如“戴眼镜的中年男人”）。
-3. picture（画面，150 个汉字以内）：谁、在哪、在做什么；景别（远景/全景/中景/近景/特写）和镜头运动（推、拉、摇、移、跟、手持、固定）；剪切多就按先后写。
-4. sound（声音，80 个汉字以内）：配乐什么时候进、什么时候出、什么乐器什么样；环境声有几层；特别的声音设计。不复述对白。
-5. key_second：这一分钟里人脸或动作最清楚、最有代表性的一个画面在视频第几秒（0–{last} 的整数）。
-6. 用中文写。拿不准的地方写“不确定”，不要编。
+3. beats：按时间先后，一个镜头或一个动作节拍写一条——剪切、镜头运动变了、人物进出画、明显的动作，都单起一条（一分钟通常 5–15 条）。每条：
+   - t：这一拍开始的秒数，精确到秒；
+   - picture：25 个汉字以内，谁、在做什么，带景别或镜头运动（如“推近 Kay 的脸”“切到 Fritz 低头”“全景，众人围桌站着”）；
+   - sound：只在声音有变化的那一拍写（配乐进、出、换了，环境声变了，特别的声音设计），20 个汉字以内；没变化就不要这个字段。不复述对白。
+4. key_second：这一分钟里人脸或动作最清楚、最有代表性的一个画面在第几秒。
+5. 用中文写。拿不准的地方写“不确定”，不要编。
 
-只返回 JSON，不要别的字：{{"picture": "…", "sound": "…", "key_second": 整数}}
+只返回 JSON，不要别的字：{{"beats": [{{"t": 秒, "picture": "…", "sound": "…"}}], "key_second": 秒}}
 
 演员表（角色=演员）：
 {cast}
 {hints}
-这一分钟的字幕（只用来帮你认人，不要复述，不要据此推断后面的剧情）：
+这一分钟的字幕（方括号里是秒；只用来帮你认人、对时间，不要复述，不要据此推断后面的剧情）：
 {subs}"""
 
 
-def build_prompt(start_ms, end_ms, cast, hints, cues):
-    rel = [f"[{(c['start_ms'] - start_ms) // 1000}s] {c['text']}" for c in cues
+def build_prompt(start_ms, end_ms, cast, hints, cues, chunk_t0_ms=None):
+    if chunk_t0_ms is None:
+        chunk_t0_ms = start_ms - start_ms % (CHUNK_MIN * 60000)
+    s0 = (start_ms - chunk_t0_ms) // 1000
+    rel = [f"[{(c['start_ms'] - chunk_t0_ms) // 1000}s] {c['text']}" for c in cues
            if c["start_ms"] < end_ms and c["end_ms"] > start_ms]
     return PROMPT.format(
-        a=C.clock(start_ms), b=C.clock(end_ms), last=max(0, (end_ms - start_ms) // 1000 - 1),
+        a=C.clock(start_ms), b=C.clock(end_ms), c0=C.clock(chunk_t0_ms),
+        s0=s0, s1=s0 + max(1, (end_ms - start_ms) // 1000),
         cast="\n".join(f"- {r}={a}" if a else f"- {r}" for r, a in cast) or "（没有）",
         hints=("字幕里的说话人标注（仅供参考）：" + "、".join(hints[:20]) + "\n") if hints else "",
         subs="\n".join(rel) or "（这一分钟没有字幕）")
 
 
+def _seconds(v):
+    """模型回的时间：数字，或 "m:ss" / "h:mm:ss" 字符串 → 秒。"""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        v = v.strip().rstrip("s")
+        try:
+            if ":" in v:
+                sec = 0.0
+                for part in v.split(":"):
+                    sec = sec * 60 + float(part)
+                return sec
+            return float(v)
+        except ValueError:
+            pass
+    raise ValueError(f"时间看不懂：{v!r}")
+
+
 def parse_reply(text):
+    """→ {"beats": [{"t": 秒, "picture", "sound"?}], "key_second": 秒}（秒都是模型回的原样，还没换算成影片时间）。"""
     t = (text or "").strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
     m = re.search(r"\{.*\}", t, re.S)
     if not m:
         raise ValueError("回的不是 JSON")
     d = json.loads(m.group(0))
-    if not isinstance(d.get("picture"), str) or not isinstance(d.get("sound"), str):
-        raise ValueError("JSON 里缺 picture / sound")
+    beats = []
+    for b in d.get("beats") or []:
+        if not isinstance(b, dict) or not isinstance(b.get("picture"), str) or not b["picture"].strip():
+            continue
+        beat = {"t": _seconds(b.get("t")), "picture": b["picture"].strip()}
+        if isinstance(b.get("sound"), str) and b["sound"].strip():
+            beat["sound"] = b["sound"].strip()
+        beats.append(beat)
+    if not beats:
+        raise ValueError("JSON 里没有 beats")
     try:
-        ks = int(float(d.get("key_second") or 0))
-    except (TypeError, ValueError):
-        ks = 0
-    return {"picture": d["picture"].strip(), "sound": d["sound"].strip(), "key_second": ks}
+        ks = _seconds(d.get("key_second"))
+    except ValueError:
+        ks = beats[0]["t"]
+    return {"beats": sorted(beats, key=lambda b: b["t"]), "key_second": ks}
+
+
+def to_film_ms(t, chunk_t0_ms, s0, start_ms, end_ms):
+    """模型回的秒 → 影片毫秒。带 videoMetadata 起止时，Gemini 一般按整份小样片的时间轴报；
+    偶尔从这一分钟的开头算起（比 s0 小得多），那就补上 s0。最后夹在这一分钟里。"""
+    if t < s0 - 2:
+        t += s0
+    ms = int(round(chunk_t0_ms + t * 1000))
+    return max(start_ms, min(ms, end_ms - 1))
+
+
+def film_beats(reply, chunk_t0_ms, start_ms, end_ms):
+    s0 = (start_ms - chunk_t0_ms) / 1000
+    beats = []
+    for b in reply["beats"]:
+        row = {"t_ms": to_film_ms(b["t"], chunk_t0_ms, s0, start_ms, end_ms), "picture": b["picture"]}
+        if b.get("sound"):
+            row["sound"] = b["sound"]
+        beats.append(row)
+    beats.sort(key=lambda b: b["t_ms"])
+    key_ms = to_film_ms(reply["key_second"], chunk_t0_ms, s0, start_ms, end_ms)
+    return beats, key_ms
 
 
 # ---------- 调模型：只有这一个函数 ----------
+
+_upload_locks = {}
+_uploaded = set()
+_locks_guard = threading.Lock()
+
 
 def sense(prompt, clip, tmp_dir):
     """把一段视频（连声音）和提示词交给会看会听的模型，返回模型回的文字。
 
     clip = {"proxy": 小样片路径, "start_s": 在小样片里从第几秒开始, "dur_s": 多长}
-    现在：用 ffmpeg 从小样片里不重编码地切出这一分钟（关键帧每 10 秒一个，所以切得准），
-    整段塞进 OpenAI 格式的 image_url（data:video/mp4;base64,…）递给传话筒；Gemini 原生看视频、听声音。
-    以后换成 Nox-Sensory：把 proxy 上传一次，按 start_s / dur_s 的起止时间问——只改这里。
+    走 Nox-Sensory 的 ask（原生 Gemini）：整份小样片只上传一次（缓存在 ~/nox-state/sensory/files.json，
+    约 46 小时），每一分钟按 videoMetadata 起止时间问，不再切片、不再整段塞 base64。
     """
-    os.makedirs(tmp_dir, exist_ok=True)
-    piece = os.path.join(tmp_dir, f"m_{int(clip['start_s']):05d}_{threading.get_ident()}.mp4")
-    r = subprocess.run([C.find_ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
-                        "-ss", f"{clip['start_s']:.3f}", "-i", clip["proxy"], "-t", f"{clip['dur_s']:.3f}",
-                        "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-y", piece],
-                       capture_output=True, text=True, timeout=120)
+    del tmp_dir
+    proxy = clip["proxy"]
+    with _locks_guard:
+        lock = _upload_locks.setdefault(proxy, threading.Lock())
+    if proxy in _uploaded:
+        return _ask(prompt, clip)
+    with lock:   # 同一份小样片：第一问负责上传，别的分钟等它传完再用缓存，不重复上传
+        out = _ask(prompt, clip)
+        _uploaded.add(proxy)
+        return out
+
+
+def _ask(prompt, clip):
+    r = subprocess.run([SENSORY, "ask", clip["proxy"], "--json",
+                        "--start", f"{clip['start_s']:.3f}", "--end", f"{clip['start_s'] + clip['dur_s']:.3f}",
+                        "--temperature", "0.2", "--model", MODEL],
+                       input=prompt, capture_output=True, text=True, timeout=900,
+                       env={**os.environ, "NOX_RELAY_KEY": os.environ.get("NOX_RELAY_KEY") or "nox-relay-placeholder"})
     if r.returncode != 0:
-        raise RuntimeError("切这一分钟没切出来：" + r.stderr.strip()[-300:])
-    try:
-        with open(piece, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-    finally:
-        try:
-            os.remove(piece)
-        except OSError:
-            pass
-    body = {"model": MODEL, "temperature": 0.2,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": "data:video/mp4;base64," + b64}}]}]}
-    req = urllib.request.Request(RELAY, data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=240) as resp:
-        d = json.load(resp)
-    return d["choices"][0]["message"]["content"]
+        raise RuntimeError("Nox-Sensory ask 没成：" + r.stderr.strip()[-300:])
+    return r.stdout
 
 
 # ---------- 小样片 ----------
@@ -198,9 +252,24 @@ def shrink(src, out, width=PUSH_WIDTH):
 
 # ---------- 主流程 ----------
 
+def _media_offline(media_key, base):
+    """影院没应时：media_key 是已有消化包的 id，就用包里存的 meta（小样片、字幕都已经在包里了）。"""
+    try:
+        return C.find_media(media_key, base)
+    except C.CinemaDown:
+        meta_path = os.path.join(C.digest_dir(media_key), "meta.json")
+        if not os.path.exists(meta_path):
+            raise
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        log("影院没应，用消化包里存的 meta 接着做（关键帧只能沿用旧的）。")
+        return {"id": media_key, "title": meta.get("title")}
+
+
 def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, workers=4, cutters=2,
-        retries=4, base=None):
-    media = C.find_media(media_key, base)
+        retries=4, base=None, redo=False):
+    """redo=True：已经做过的分钟也重做（画面、声音、节拍重写），关键帧沿用旧的、不再回去拉片子。"""
+    media = _media_offline(media_key, base)
     mid = media["id"]
     ddir = C.digest_dir(mid)
     os.makedirs(ddir, exist_ok=True)
@@ -236,7 +305,8 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
     hints = C.speakers(cues)
     total_min = math.ceil(dur / 60000)
     last = total_min if to_min is None else min(total_min, int(to_min))
-    done = {row["start_ms"] for row in C.load_minutes(mid)}
+    old_rows = {row["start_ms"]: row for row in C.load_minutes(mid)}
+    done = set() if redo else set(old_rows)
     todo = [m for m in range(int(from_min), last) if m * 60000 not in done]
     log(f"《{meta['title']}》{C.clock(dur)}，共 {total_min} 分钟；这次 {from_min}–{last} 分钟，"
         f"已有 {last - int(from_min) - len(todo)}，要做 {len(todo)}。演员表 {len(cast)} 人，字幕 {len(cues)} 条。")
@@ -269,7 +339,8 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
             log(f"{C.clock(start)} 跳过：{e}")
             stats["fail"] += 1
             return
-        prompt = build_prompt(start, end, cast, hints, cues)
+        chunk_t0 = c * CHUNK_MIN * 60000
+        prompt = build_prompt(start, end, cast, hints, cues, chunk_t0)
         clip = {"proxy": proxy, "start_s": (m - c * CHUNK_MIN) * 60, "dur_s": (end - start) / 1000}
         t = time.time()
         reply, err = None, None
@@ -277,10 +348,8 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
             try:
                 reply = parse_reply(sense(prompt, clip, tmp_root))
                 break
-            except urllib.error.HTTPError as e:
-                err = f"传话筒 {e.code}"
-            except (urllib.error.URLError, OSError, TimeoutError) as e:
-                err = f"传话筒没应：{type(e).__name__}"
+            except (OSError, TimeoutError, subprocess.TimeoutExpired) as e:
+                err = f"模型没应：{type(e).__name__}"
             except (ValueError, KeyError, RuntimeError) as e:
                 err = str(e)[:200]
             if attempt < retries:
@@ -289,7 +358,8 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
             log(f"{C.clock(start)} 失败（{err}），下次续跑再做")
             stats["fail"] += 1
             return
-        ks = max(0, min(reply["key_second"], int((end - start) / 1000) - 1))
+        beats, key_at = film_beats(reply, chunk_t0, start, end)
+        ks = max(0, min(int((key_at - start) / 1000), int((end - start) / 1000) - 1))
         # 关键帧：从候选里挑最近的一张；候选没有就回去截
         rel = (m - c * CHUNK_MIN) * 60 + ks
         n = int(round(rel / GRID_S))
@@ -298,16 +368,22 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
         key_ms = max(start, min(key_ms, end - 1))
         full = os.path.join(kf_dir, f"{m:04d}.jpg")
         ok = False
-        if os.path.exists(grid):
+        push = None
+        prev = old_rows.get(start) if redo else None
+        if prev and prev.get("key_full") and os.path.exists(prev["key_full"]):
+            key_ms, full, ok = prev["key_ms"], prev["key_full"], True   # redo：关键帧沿用旧的
+            push = prev.get("key_push")
+        elif os.path.exists(grid):
             shutil.copyfile(grid, full)
             ok = True
         else:
             ok = grab_full(url, key_ms, full)
-        push = None
-        if ok and m % PUSH_EVERY == 0:
+        if ok and push is None and m % PUSH_EVERY == 0:
             p = os.path.join(push_dir, f"{m:04d}.jpg")
             push = p if shrink(full, p) else None
-        row = {"start_ms": start, "end_ms": end, "picture": reply["picture"], "sound": reply["sound"],
+        row = {"start_ms": start, "end_ms": end, "beats": beats,
+               "picture": "；".join(b["picture"] for b in beats),
+               "sound": "；".join(b["sound"] for b in beats if b.get("sound")),
                "key_ms": key_ms, "key_full": full if ok else None, "key_push": push}
         with write_lock:
             with open(out_path, "a", encoding="utf-8") as f:

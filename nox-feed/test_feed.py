@@ -27,7 +27,7 @@ def lines_after(text, label):
     out = []
     if label in ls:
         for x in ls[ls.index(label) + 1:]:
-            if x in ("台词", "画面", "声音", "图", "她说"):
+            if x in ("台词", "时间线", "画面", "声音", "图", "她说"):
                 break
             out.append(x)
     return out
@@ -127,6 +127,25 @@ class Gate(unittest.TestCase):
         self.assertEqual(lines_after(out[0], "画面"), ["4:00 pic4"])
 
 
+class Beats(unittest.TestCase):
+    MIN = [{"start_ms": m * 60000, "end_ms": (m + 1) * 60000, "picture": f"pic{m}", "sound": "",
+            "beats": [{"t_ms": m * 60000 + 2000, "picture": f"推近 {m}"},
+                      {"t_ms": m * 60000 + 8000, "picture": f"切 {m}", "sound": "配乐进"}],
+            "key_ms": m * 60000 + 30000, "key_push": None} for m in range(10)]
+
+    def test_beats_interleave_with_subtitles_up_to_playhead(self):
+        f = Feeder(every=180, idle_stop=600, loader=lambda mid: (CUES, self.MIN), now=0)
+        f.step(room(0), now=0)
+        out, _ = f.step(room(185_500), now=180)
+        tl = lines_after(out[0], "时间线")
+        self.assertEqual(tl[:4], ["0:02 推近 0", "0:05 「line5」", "0:08 切 0", "0:08 声：配乐进"])
+        self.assertIn("3:02 推近 3", tl)                 # 播放头 3:05.5 之前的拍子放行
+        self.assertNotIn("3:08 切 3", tl)                # 之后的不递
+        self.assertNotIn("画面", out[0].split("\n"))
+        out, _ = f.step(room(370_000), now=360)
+        self.assertEqual(lines_after(out[0], "时间线")[0], "3:08 切 3")   # 接着往后，不重复
+
+
 class Bits(unittest.TestCase):
     def test_split(self):
         text = "头\n" + "\n".join("x" * 50 for _ in range(100))
@@ -152,11 +171,28 @@ class Bits(unittest.TestCase):
                                 ["SOLDIER"], [{"start_ms": 77_000, "end_ms": 79_000, "text": "Dan."},
                                               {"start_ms": 130_000, "end_ms": 131_000, "text": "later"}])
         self.assertIn("- Kay Graham=Meryl Streep", p)
-        self.assertIn("[17s] Dan.", p)
+        self.assertIn("[77s] Dan.", p)                      # 小样片时间轴上的秒
+        self.assertIn("第 60–120 秒", p)
         self.assertNotIn("later", p)
         self.assertIn("不要使用你对这部电影的任何了解", p)
-        r = digest.parse_reply('```json\n{"picture": "画", "sound": "声", "key_second": "12"}\n```')
-        self.assertEqual(r, {"picture": "画", "sound": "声", "key_second": 12})
+        r = digest.parse_reply('```json\n{"beats": [{"t": "1:05", "picture": "切到 Fritz 低头", "sound": "配乐进"},'
+                               ' {"t": 62, "picture": "推近 Kay 的脸"}, {"t": 70, "picture": " "}], "key_second": "64"}\n```')
+        self.assertEqual(r, {"beats": [{"t": 62.0, "picture": "推近 Kay 的脸"},
+                                       {"t": 65.0, "picture": "切到 Fritz 低头", "sound": "配乐进"}],
+                             "key_second": 64.0})
+        with self.assertRaises(ValueError):
+            digest.parse_reply('{"beats": []}')
+
+    def test_beats_to_film_time(self):
+        # 第 34 分钟在第 3 段小样片（30:00 起）里是第 240–300 秒
+        reply = {"beats": [{"t": 252, "picture": "推近 Kay 的脸"}, {"t": 258, "picture": "切到 Fritz 低头", "sound": "配乐进"}],
+                 "key_second": 255}
+        beats, key = digest.film_beats(reply, 1_800_000, 2_040_000, 2_100_000)
+        self.assertEqual([b["t_ms"] for b in beats], [2_052_000, 2_058_000])
+        self.assertEqual(key, 2_055_000)
+        # 模型从这一分钟开头算起的（12 秒）：补上起点
+        beats, _ = digest.film_beats({"beats": [{"t": 12, "picture": "x"}], "key_second": 999}, 1_800_000, 2_040_000, 2_100_000)
+        self.assertEqual(beats[0]["t_ms"], 2_052_000)
 
 
 if __name__ == "__main__":
