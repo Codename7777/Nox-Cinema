@@ -65,15 +65,9 @@ test('film library owns rescan, search, collapse, and responsive sizing', async 
   assert.match(css, /--page-gutter:\s*clamp\(/);
   assert.match(css, /--cinema-max-width:/);
   assert.doesNotMatch(css, /--card-width:/);
-  assert.match(css, /body::before\s*\{[\s\S]*?repeating-linear-gradient\(0deg/);
-  assert.match(css, /body::before\s*\{[\s\S]*?repeating-linear-gradient\(90deg/);
-  assert.match(css, /body::after\s*\{[\s\S]*?repeating-linear-gradient\(to bottom/);
-  assert.match(css, /left clamp\(10px, 1\.8vw, 30px\)/);
-  assert.match(css, /right clamp\(10px, 1\.8vw, 30px\)/);
-  assert.match(css, /linear-gradient\(103deg/);
-  assert.match(css, /linear-gradient\(77deg/);
-  assert.doesNotMatch(css, /radial-gradient\(circle at 4\.5% 38%/);
-  assert.doesNotMatch(css, /radial-gradient\(circle at 95\.5% 63%/);
+  // 12/7 换成 Nox 那一套：没有胶片齿孔、没有满屏的光斑，只压一圈暗角
+  assert.match(css, /body::before\s*\{[\s\S]*?radial-gradient\(ellipse 120% 90% at 50% 40%/);
+  assert.doesNotMatch(css, /repeating-linear-gradient/);
   assert.match(css, /\.library-section\.collapsed \.library-body/);
 });
 
@@ -287,22 +281,27 @@ test('wide screens switch between a library wing, a room wing, and a centered fo
   assert.match(app, /--cinema-workspace-height/);
 });
 
-test('cinema presentation uses a low-glare moonlight film palette', async () => {
-  const css = await read('public/styles.css');
+test('cinema presentation uses the Nox palette: warm black, gold hairlines, serif titles', async () => {
+  const [html, css] = await Promise.all([
+    read('public/index.html'),
+    read('public/styles.css')
+  ]);
 
-  assert.match(css, /\/\* Film-light refinement — atmosphere over ornament \*\//);
-  assert.match(css, /\/\* Low-glare text pass — keep the moonlight, lose the glare \*\//);
-  assert.match(css, /--ink:\s*#cbd6e2;/);
-  assert.match(css, /--silver:\s*#c3cfdb;/);
-  assert.match(css, /--mint:\s*#7fb4a1;/);
-  assert.match(css, /--violet:\s*#9a91bd;/);
-  assert.match(css, /--amber:\s*#a6683d;/);
-  assert.match(css, /body\s*\{[\s\S]*?radial-gradient\(ellipse at 15% 8%, rgba\(129, 178, 214, 0\.15\)/);
-  assert.match(css, /\.message-item\.sender-ai p\s*\{[\s\S]*?color:\s*#8fb2cc;/);
-  assert.match(css, /\.media-card strong\s*\{[\s\S]*?background:\s*linear-gradient\(90deg, #aebcca 0%, #8ca9bd 56%, #8f8aa3 100%\)/);
+  assert.match(html, /family=Cormorant\+Garamond/);
+  assert.match(html, /Noto\+Serif\+SC/);
+  assert.match(css, /--void:\s*#0a0806;/);
+  assert.match(css, /--ink:\s*#f3e6cd;/);
+  assert.match(css, /--gold:\s*#c19a56;/);
+  assert.match(css, /--hair:\s*rgba\(193, 154, 86, 0\.38\);/);
+  assert.match(css, /--serif:\s*"Cormorant Garamond"/);
+  // 名字的颜色：阿夜金、阿柒奶油
+  assert.match(css, /--name-ai:\s*#d9b56c;/);
+  assert.match(css, /--name-user:\s*#eadcbf;/);
+  assert.match(css, /\.stack-item\.sender-ai b\s*\{[\s\S]*?color:\s*var\(--name-ai\);/);
+  assert.doesNotMatch(css, /-webkit-text-fill-color:\s*transparent/);
 });
 
-test('on-screen words: side stack by default, GPU-only motion, our own large subtitles above the controls', async () => {
+test('on-screen words: side stack by default, GPU-only motion, subtitles sized to the picture just above the controls', async () => {
   const [html, css, app] = await Promise.all([
     read('public/index.html'),
     read('public/styles.css'),
@@ -313,14 +312,45 @@ test('on-screen words: side stack by default, GPU-only motion, our own large sub
   assert.match(html, /id="danmakuStack"/);
   assert.match(html, /id="danmakuSizeButton"/);
   assert.match(app, /const DANMAKU_DISPLAY_MODE = 'stack';/);
-  assert.match(app, /owc-danmaku-size/);
+  assert.match(app, /owc-danmaku-size-v2/);
   assert.match(app, /translate3d\(\$\{layerWidth\}px/);
   assert.match(app, /element\.track\.mode = 'hidden'/);
   assert.match(app, /addEventListener\('cuechange', renderSubtitleOverlay\)/);
   assert.match(app, /if \(incoming\.length \|\| roomChanged \|\| countChanged\) renderRoomState\(\);/);
   assert.doesNotMatch(css, /@keyframes danmaku-travel/);
-  assert.match(css, /--subtitle-font:\s*calc\(clamp\(28px, 3cqw, 56px\)/);
-  assert.match(css, /--danmaku-font:\s*calc\(clamp\(22px, 2\.2cqw, 40px\)/);
-  assert.match(css, /\.subtitle-overlay\s*\{[\s\S]*?bottom:\s*var\(--controls-safe\);/);
+  // 12/7：旧的 S 成了新的 L，新的 S 跟名字一样大；字幕只跟画面宽度走，不再到顶封死
+  assert.match(app, /s: \{ label: 'Small', cqw: 0\.68/);
+  assert.match(app, /l: \{ label: 'Large', cqw: 1\.07/);
+  assert.match(css, /--subtitle-font:\s*max\(16px, 1\.55cqw\);/);
+  assert.match(css, /\.danmaku-stack\s*\{[\s\S]*?width:\s*34cqw;/);
+  assert.match(css, /\.player-shell\.controls-visible \.subtitle-overlay,[\s\S]*?bottom:\s*calc\(var\(--controls-h\) \+ 10px\);/);
   assert.match(css, /\.stack-slot\s*\{[\s\S]*?will-change:\s*transform;/);
+  // 最新的一条永远不会因为太长被自己挤掉
+  assert.match(app, /if \(entry === newest\) continue;/);
+});
+
+test('our own control bar replaces the native one, fullscreens the whole room, and answers the keyboard', async () => {
+  const [html, css, app] = await Promise.all([
+    read('public/index.html'),
+    read('public/styles.css'),
+    read('public/app.js')
+  ]);
+
+  assert.doesNotMatch(html, /<video[^>]*\scontrols[\s>]/);
+  for (const id of ['playButton', 'muteButton', 'volumeSlider', 'seekBar', 'seekTip', 'timeCurrent', 'timeDuration', 'ccButton', 'danmakuSizeButton', 'danmakuToggle', 'fullscreenButton', 'composerSlot', 'screenOsd']) {
+    assert.match(html, new RegExp(`id="${id}"`), id);
+  }
+  assert.equal((html.match(/id="fullscreenButton"/g) || []).length, 1);
+  assert.match(app, /cinemaWorkspace\.requestFullscreen\(\)/);
+  assert.match(app, /videoPlayer\.addEventListener\('dblclick'/);
+  assert.match(app, /composerSlot\.append\(quickComposer\)/);
+  assert.match(app, /case 'ArrowLeft':\s*seekBy\(event\.shiftKey \? -30 : -5\);/);
+  assert.match(app, /case 'ArrowRight':\s*seekBy\(event\.shiftKey \? 30 : 5\);/);
+  assert.match(app, /case 'ArrowUp':\s*setVolume\(/);
+  assert.match(app, /case 'f':\s*void toggleFullscreen\(\);/);
+  assert.match(app, /case 'm':\s*toggleMute\(\);/);
+  assert.match(app, /case 'Enter':\s*focusComposer\(\);/);
+  assert.match(app, /if \(isTypingTarget\(event\.target\)\)/);
+  assert.match(app, /owc-volume/);
+  assert.match(css, /\.cinema-workspace:fullscreen \.danmaku-dock\s*\{\s*display:\s*none;/);
 });

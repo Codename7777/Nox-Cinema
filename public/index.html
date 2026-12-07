@@ -4,13 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Open Watch Cinema</title>
+  <title>Nox Cinema</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Noto+Serif+SC:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <main class="cinema-page">
     <section class="cinema-heading" aria-labelledby="cinemaTitle">
-      <p class="eyebrow">OPEN WATCH CINEMA</p>
+      <p class="eyebrow">Nox · Cinema</p>
       <p class="cinema-whisper" id="cinemaTitle">Let the room disappear. Keep the story.</p>
     </section>
 
@@ -18,7 +21,7 @@
       <section class="player-shell" id="playerShell">
         <div class="player-stage" id="playerStage">
           <div class="screen-frame" id="screenFrame">
-            <video id="videoPlayer" controls preload="metadata" playsinline></video>
+            <video id="videoPlayer" preload="metadata" playsinline></video>
             <div class="subtitle-overlay" id="subtitleOverlay" aria-live="off"></div>
             <div class="danmaku-layer" id="danmakuLayer" aria-hidden="true"></div>
             <div class="danmaku-stack" id="danmakuStack" aria-live="polite"></div>
@@ -27,33 +30,74 @@
               <strong>The screen is waiting</strong>
               <small>Choose a film from the strip below.</small>
             </div>
+            <div class="screen-osd" id="screenOsd" aria-live="polite"></div>
 
             <div class="screen-actions" id="screenActions">
               <button class="screen-action-button sidebar-toggle-button" id="sidebarHandle" type="button" aria-expanded="false" aria-controls="roomSidebar" title="Open room sidebar">
                 <span aria-hidden="true">◀</span>
                 <b id="unreadBadge" hidden>0</b>
               </button>
-              <button class="screen-action-button fullscreen-button" id="fullscreenButton" type="button" title="Cinema full screen" aria-label="Cinema full screen">
-                <span aria-hidden="true">⛶</span>
-              </button>
+            </div>
+
+            <!-- 12/7 自己的控制条：浏览器自带那条的全屏只放大光秃秃的 video，弹幕、字幕、输入框都没了 -->
+            <div class="player-controls" id="playerControls">
+              <div class="seek-bar" id="seekBar" role="slider" tabindex="-1" aria-label="Seek" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+                <div class="seek-track">
+                  <i class="seek-buffered" id="seekBuffered"></i>
+                  <i class="seek-hover" id="seekHover"></i>
+                  <i class="seek-played" id="seekPlayed"></i>
+                </div>
+                <span class="seek-thumb" id="seekThumb"></span>
+                <span class="seek-tip" id="seekTip">0:00</span>
+              </div>
+              <div class="control-row">
+                <div class="control-group">
+                  <button class="ctl" id="playButton" type="button" title="Play (Space)" aria-label="Play">
+                    <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.8v12.4a.6.6 0 0 0 .92.5l9.6-6.2a.6.6 0 0 0 0-1L8.92 5.3a.6.6 0 0 0-.92.5z"/></svg>
+                    <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5.5" width="3.2" height="13" rx=".8"/><rect x="13.8" y="5.5" width="3.2" height="13" rx=".8"/></svg>
+                  </button>
+                  <div class="volume" id="volumeGroup">
+                    <button class="ctl" id="muteButton" type="button" title="Mute (M)" aria-label="Mute">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path class="speaker" d="M4.5 9.6h3l4.2-3.6v12l-4.2-3.6h-3z"/><path class="wave wave-1" d="M15 9.4a3.6 3.6 0 0 1 0 5.2"/><path class="wave wave-2" d="M17.4 7a7 7 0 0 1 0 10"/><path class="mute-x" d="M15.4 9.8l4.4 4.4m0-4.4l-4.4 4.4"/></svg>
+                    </button>
+                    <div class="volume-slider" id="volumeSlider" role="slider" tabindex="-1" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+                      <div class="volume-track"><i id="volumeFill"></i></div>
+                    </div>
+                  </div>
+                  <span class="time-readout" id="timeReadout"><span id="timeCurrent">0:00</span><i>/</i><span id="timeDuration">0:00</span></span>
+                </div>
+                <div class="control-center" id="composerSlot"></div>
+                <div class="control-group">
+                  <div class="menu-wrap">
+                    <button class="ctl ctl-word" id="ccButton" type="button" title="Subtitles" aria-haspopup="menu" aria-expanded="false">CC</button>
+                    <div class="ctl-menu" id="ccMenu" role="menu" hidden></div>
+                    <div class="subtitle-picker" id="subtitlePicker" hidden>
+                      <select id="subtitleSelect" aria-label="Subtitle track" disabled>
+                        <option value="off">Subtitles off</option>
+                      </select>
+                      <button id="addSubtitleButton" type="button" title="Add a local SRT or VTT subtitle">＋ SRT/VTT</button>
+                      <input id="subtitleFileInput" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
+                    </div>
+                  </div>
+                  <div class="menu-wrap">
+                    <button class="ctl ctl-word" id="danmakuSizeButton" type="button" title="Message size" aria-haspopup="menu" aria-expanded="false">Aa</button>
+                    <div class="ctl-menu" id="sizeMenu" role="menu" hidden></div>
+                  </div>
+                  <button class="ctl" id="danmakuToggle" type="button" aria-pressed="true" title="Messages on screen">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6.2h14a1 1 0 0 1 1 1v8.2a1 1 0 0 1-1 1h-8.6L6.6 19.4v-3H5a1 1 0 0 1-1-1V7.2a1 1 0 0 1 1-1z"/><path class="lines" d="M7.8 10h8.4M7.8 13h5.4"/><path class="slash" d="M4.5 4.5l15 15"/></svg>
+                  </button>
+                  <button class="ctl" id="fullscreenButton" type="button" title="Full screen (F)" aria-label="Cinema full screen">
+                    <svg class="icon-enter" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9V5.5a1 1 0 0 1 1-1H9M15 4.5h3.5a1 1 0 0 1 1 1V9M19.5 15v3.5a1 1 0 0 1-1 1H15M9 19.5H5.5a1 1 0 0 1-1-1V15"/></svg>
+                    <svg class="icon-exit" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4.5V8a1 1 0 0 1-1 1H4.5M19.5 9H16a1 1 0 0 1-1-1V4.5M15 19.5V16a1 1 0 0 1 1-1h3.5M4.5 15H8a1 1 0 0 1 1 1v3.5"/></svg>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="danmaku-dock" id="danmakuDock">
-            <button class="danmaku-toggle" id="danmakuToggle" type="button" aria-pressed="true">
-              Danmaku on
-            </button>
-            <button class="danmaku-size" id="danmakuSizeButton" type="button" title="Danmaku and subtitle text size">Aa · M</button>
-            <div class="subtitle-picker" id="subtitlePicker">
-              <label for="subtitleSelect">CC</label>
-              <select id="subtitleSelect" aria-label="Subtitle track" disabled>
-                <option value="off">Subtitles off</option>
-              </select>
-              <button id="addSubtitleButton" type="button" title="Add a local SRT or VTT subtitle">＋ SRT/VTT</button>
-              <input id="subtitleFileInput" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
-            </div>
             <form class="quick-composer" id="quickComposer" hidden>
-              <input id="quickMessageInput" type="text" maxlength="800" autocomplete="off" placeholder="Say it at this frame…">
+              <input id="quickMessageInput" type="text" maxlength="800" autocomplete="off" placeholder="Say it at this frame…" aria-label="Message at this frame">
               <button type="submit">Send</button>
             </form>
             <span class="dock-note" id="dockNote">Open the room when the story asks for company.</span>
@@ -201,7 +245,7 @@
   </main>
 
   <footer>
-    Open Watch Cinema · Keep the lights low and the room close.
+    Nox Cinema · Keep the lights low and the room close.
   </footer>
 
   <script type="module" src="/app.js"></script>

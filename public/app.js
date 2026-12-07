@@ -178,10 +178,32 @@ const currentNameLabel = document.querySelector('#currentNameLabel');
 const senderNameInput = document.querySelector('#senderNameInput');
 const sidebarMessageInput = document.querySelector('#sidebarMessageInput');
 const sessionList = document.querySelector('#sessionList');
+const danmakuDock = document.querySelector('#danmakuDock');
+const playerControls = document.querySelector('#playerControls');
+const playButton = document.querySelector('#playButton');
+const muteButton = document.querySelector('#muteButton');
+const volumeSlider = document.querySelector('#volumeSlider');
+const volumeFill = document.querySelector('#volumeFill');
+const timeCurrent = document.querySelector('#timeCurrent');
+const timeDuration = document.querySelector('#timeDuration');
+const seekBar = document.querySelector('#seekBar');
+const seekPlayed = document.querySelector('#seekPlayed');
+const seekBuffered = document.querySelector('#seekBuffered');
+const seekHover = document.querySelector('#seekHover');
+const seekThumb = document.querySelector('#seekThumb');
+const seekTip = document.querySelector('#seekTip');
+const ccButton = document.querySelector('#ccButton');
+const ccMenu = document.querySelector('#ccMenu');
+const sizeMenu = document.querySelector('#sizeMenu');
+const composerSlot = document.querySelector('#composerSlot');
+const screenOsd = document.querySelector('#screenOsd');
 
 const STORAGE = {
   danmaku: 'owc-danmaku-enabled',
-  danmakuSize: 'owc-danmaku-size',
+  // 12/7 换了一套大小（旧的 S 成了现在的 L），换个钥匙，旧的选择不带过来，从 M 开始
+  danmakuSize: 'owc-danmaku-size-v2',
+  volume: 'owc-volume',
+  muted: 'owc-muted',
   senderName: 'owc-sender-name',
   playbackProgress: 'owc-playback-progress-v1',
   subtitleChoices: 'owc-subtitle-choices-v1',
@@ -211,10 +233,16 @@ const DANMAKU_DISPLAY_MODE = 'stack';
 // 一条短弹幕横穿整个屏幕的秒数。速度 = 屏宽 / 这个数，所以同一屏上每条一样快、不会追尾；
 // 长的多走自己那段长度，自然多停一会儿。
 const DANMAKU_CROSS_SECONDS = 9;
-const DANMAKU_SIZES = { s: 0.85, m: 1, l: 1.2 };
+// 侧边那列的字号，按画面宽度（cqw）走，窗口、全屏一个比例。12/7 她说太大、全屏盖住三分之一的画面：
+// 旧的 S 成了新的 L；新的 S 跟名字（阿夜/阿柒那两个小字）一样大；M 在中间。floor 是小窗口里的下限。
+const DANMAKU_SIZES = {
+  s: { label: 'Small', cqw: 0.68, floor: 12 },
+  m: { label: 'Medium', cqw: 0.875, floor: 13 },
+  l: { label: 'Large', cqw: 1.07, floor: 15 }
+};
 const danmakuLaneTails = [];
 const danmakuAnimations = new Set();
-// 侧边一列：最多几条同时在屏上；每条停 4 秒 + 每字 0.25 秒（最多 15 秒），只在片子播着时倒数。
+// 侧边一列：最多几条同时在屏上；每条停 4 秒 + 每字 0.2 秒（最多 45 秒，长的要读得完），只在片子播着时倒数。
 const STACK_MAX_VISIBLE = 5;
 const STACK_GAP_PX = 10;
 const STACK_FADE_MS = 1400;
@@ -222,6 +250,10 @@ const stackEntries = [];
 let danmakuSize = DANMAKU_SIZES[localStorage.getItem(STORAGE.danmakuSize)] ? localStorage.getItem(STORAGE.danmakuSize) : 'm';
 let playbackSyncTimer = null;
 let controlsHideTimer = null;
+let openMenu = null;
+let seekDragging = false;
+let volumeDragging = false;
+let osdTimer = null;
 let lastProgressWriteAt = 0;
 let danmakuEnabled = localStorage.getItem(STORAGE.danmaku) !== 'false';
 let playbackProgress = readStoredObject(STORAGE.playbackProgress);
@@ -569,6 +601,7 @@ function renderSubtitleOptions(item, { localLabel = null, selectedValue = 'off' 
     ? selectedValue
     : 'off';
   addSubtitleButton.disabled = !item;
+  syncCcControl();
 }
 
 function preferredSubtitleChoice(item) {
@@ -687,6 +720,7 @@ async function addLocalSubtitle(file) {
     language: 'und'
   });
   subtitleSelect.value = 'local';
+  syncCcControl();
 }
 
 function roomIsWritable() {
@@ -826,24 +860,38 @@ function savePlaybackProgress({ force = false } = {}) {
   lastProgressWriteAt = now;
 }
 
+// 控制条和右边的小把手一起出现、一起藏：鼠标一动就出来，停 2.4 秒藏起来。
+// 暂停着、菜单开着、正在拖进度条、焦点在控制条或输入框里，都不藏。
+const CONTROLS_IDLE_MS = 2400;
+
+function controlsPinned() {
+  return screenActions.matches(':focus-within')
+    || playerControls.matches(':focus-within')
+    || playerControls.matches(':hover')
+    || Boolean(openMenu)
+    || seekDragging
+    || volumeDragging
+    || (videoPlayer.paused && playerShell.classList.contains('has-media'));
+}
+
+function hideControlsIfIdle() {
+  if (controlsPinned()) {
+    controlsHideTimer = setTimeout(hideControlsIfIdle, CONTROLS_IDLE_MS);
+    return;
+  }
+  playerShell.classList.remove('controls-visible');
+}
+
 function showScreenActions({ linger = true } = {}) {
   playerShell.classList.add('controls-visible');
   clearTimeout(controlsHideTimer);
   if (!linger) return;
-  controlsHideTimer = setTimeout(() => {
-    if (!screenActions.matches(':focus-within')) {
-      playerShell.classList.remove('controls-visible');
-    }
-  }, 1800);
+  controlsHideTimer = setTimeout(hideControlsIfIdle, CONTROLS_IDLE_MS);
 }
 
 function hideScreenActionsSoon() {
   clearTimeout(controlsHideTimer);
-  controlsHideTimer = setTimeout(() => {
-    if (!screenActions.matches(':focus-within')) {
-      playerShell.classList.remove('controls-visible');
-    }
-  }, 260);
+  controlsHideTimer = setTimeout(hideControlsIfIdle, 260);
 }
 
 function setSidebarOpen(open) {
@@ -950,22 +998,29 @@ function spawnScrollingDanmaku(message) {
 }
 
 function stackLifetimeMs(text) {
-  return Math.min(15, 4 + 0.25 * Array.from(String(text || '')).length) * 1000;
+  return Math.min(45, 4 + 0.2 * Array.from(String(text || '')).length) * 1000;
 }
 
 // 侧边一列的排版：每条是一个绝对定位的槽，只改它的 translate3d（CSS transition 走合成器），
 // 新的在最底下，旧的按高度往上叠。高度只在放进来、换字号、换窗口大小时量一次。
+// 12/7：以前一条长话自己就比这一列高，会把自己算成“顶出去了”当场淡掉——最新的那条反而看不见。
+// 现在最新的一条永远留着；放不下时走的只是上面老的。最新的一条比整列还高，就顶着列的上沿往下排。
 function layoutStack({ measure = false } = {}) {
   const limit = danmakuStack.clientHeight;
+  const newest = stackEntries.findLast((entry) => !entry.leaving);
   let offset = 0;
+  let kept = 0;
   for (let index = stackEntries.length - 1; index >= 0; index -= 1) {
     const entry = stackEntries[index];
     if (measure || !entry.height) entry.height = entry.slot.offsetHeight;
-    entry.slot.style.transform = `translate3d(0, ${-offset}px, 0)`;
+    const y = entry === newest && entry.height > limit ? entry.height - limit : -offset;
+    entry.slot.style.transform = `translate3d(0, ${Math.round(y)}px, 0)`;
     offset += entry.height + STACK_GAP_PX;
-    // 顶出这一列的高度、或者超过条数的，最老的先走。
-    const overflow = offset - STACK_GAP_PX > limit || stackEntries.length - index > STACK_MAX_VISIBLE;
-    if (overflow && !entry.leaving) fadeStackEntry(entry, { quick: true });
+    if (entry.leaving) continue;
+    kept += 1;
+    if (entry === newest) continue;
+    const overflow = offset - STACK_GAP_PX > limit || kept > STACK_MAX_VISIBLE;
+    if (overflow) fadeStackEntry(entry, { quick: true });
   }
 }
 
@@ -1050,16 +1105,18 @@ function setOverlayMotion(playing) {
 }
 
 function applyDanmakuSize() {
-  screenFrame.style.setProperty('--overlay-scale', String(DANMAKU_SIZES[danmakuSize]));
-  danmakuSizeButton.textContent = `Aa · ${danmakuSize.toUpperCase()}`;
-  // 字号变了，字幕让位的高度、侧边那列每条的高度都重算。
-  renderSubtitleOverlay();
+  const size = DANMAKU_SIZES[danmakuSize];
+  screenFrame.style.setProperty('--danmaku-font', `max(${size.floor}px, ${size.cqw}cqw)`);
+  screenFrame.dataset.msgSize = danmakuSize;
+  danmakuSizeButton.title = `Message size · ${size.label}`;
+  // 字号变了，侧边那列每条的高度都重算。
   layoutStack({ measure: true });
 }
 
 function updateDanmakuControls() {
-  danmakuToggle.textContent = danmakuEnabled ? 'Danmaku on' : 'Danmaku off';
   danmakuToggle.setAttribute('aria-pressed', String(danmakuEnabled));
+  danmakuToggle.setAttribute('aria-label', danmakuEnabled ? 'Hide messages on screen' : 'Show messages on screen');
+  danmakuToggle.title = danmakuEnabled ? 'Messages on screen · on' : 'Messages on screen · off';
   danmakuToggle.classList.toggle('off', !danmakuEnabled);
   quickComposer.hidden = !(danmakuEnabled && roomIsWritable());
 
@@ -1789,6 +1846,443 @@ function schedulePlaybackSync() {
   }, 250);
 }
 
+// ---- 12/7 自己的控制条 ----
+// 浏览器自带的那条（<video controls>）全屏只放大光秃秃的画面，侧边的话、字幕、输入框都不跟着走；
+// 换成自己画的：全屏的是整个放映间（cinemaWorkspace），屏上的东西都还在。
+
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+function mediaDuration() {
+  const duration = videoPlayer.duration;
+  return Number.isFinite(duration) && duration > 0 ? duration : 0;
+}
+
+function hasPlayableMedia() {
+  return playerShell.classList.contains('has-media') && mediaDuration() > 0;
+}
+
+function renderPlayState() {
+  const paused = videoPlayer.paused;
+  playerShell.classList.toggle('is-paused', paused);
+  playButton.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+  playButton.title = paused ? 'Play (Space)' : 'Pause (Space)';
+  // 停着的时候控制条一直在（她暂停多半是要读字、要找时间点）
+  if (paused && playerShell.classList.contains('has-media')) showScreenActions();
+}
+
+function renderTime({ previewSeconds = null } = {}) {
+  const duration = mediaDuration();
+  const current = previewSeconds ?? (Number.isFinite(videoPlayer.currentTime) ? videoPlayer.currentTime : 0);
+  timeCurrent.textContent = formatFilmTime(current * 1000);
+  timeDuration.textContent = formatFilmTime(duration * 1000);
+  const fraction = duration ? clamp01(current / duration) : 0;
+  seekPlayed.style.transform = `scaleX(${fraction})`;
+  seekThumb.style.left = `${fraction * 100}%`;
+  seekBar.setAttribute('aria-valuemax', String(Math.round(duration)));
+  seekBar.setAttribute('aria-valuenow', String(Math.round(current)));
+  seekBar.setAttribute('aria-valuetext', `${formatFilmTime(current * 1000)} of ${formatFilmTime(duration * 1000)}`);
+}
+
+function renderBuffered() {
+  const duration = mediaDuration();
+  const ranges = videoPlayer.buffered;
+  let end = 0;
+  if (duration && ranges) {
+    for (let index = 0; index < ranges.length; index += 1) {
+      if (ranges.start(index) <= videoPlayer.currentTime + 0.5) end = Math.max(end, ranges.end(index));
+    }
+  }
+  seekBuffered.style.transform = `scaleX(${duration ? clamp01(end / duration) : 0})`;
+}
+
+async function togglePlay() {
+  if (!hasPlayableMedia()) return;
+  if (videoPlayer.paused || videoPlayer.ended) {
+    try {
+      await videoPlayer.play();
+    } catch (error) {
+      if (error?.name !== 'AbortError') setPlayerNotice(`The film could not start: ${error.message}`, true);
+    }
+  } else {
+    videoPlayer.pause();
+  }
+}
+
+function seekTo(seconds) {
+  const duration = mediaDuration();
+  if (!duration) return;
+  videoPlayer.currentTime = Math.min(Math.max(0, seconds), Math.max(0, duration - 0.05));
+  renderTime();
+}
+
+function seekBy(seconds) {
+  if (!hasPlayableMedia()) return;
+  seekTo(videoPlayer.currentTime + seconds);
+  const sign = seconds < 0 ? '−' : '+';
+  showOsd({
+    main: `${sign} ${Math.abs(seconds)} s`,
+    sub: `${formatFilmTime(videoPlayer.currentTime * 1000)} / ${formatFilmTime(mediaDuration() * 1000)}`
+  });
+}
+
+function seekFractionFor(event) {
+  const rect = seekBar.getBoundingClientRect();
+  return rect.width ? clamp01((event.clientX - rect.left) / rect.width) : 0;
+}
+
+function renderSeekHover(fraction) {
+  const duration = mediaDuration();
+  if (!duration) return;
+  seekHover.style.transform = `scaleX(${fraction})`;
+  seekTip.textContent = formatFilmTime(fraction * duration * 1000);
+  // 提示框别探出画面两边
+  const width = seekBar.clientWidth;
+  const tipHalf = seekTip.offsetWidth / 2;
+  const x = Math.min(Math.max(fraction * width, tipHalf + 4), width - tipHalf - 4);
+  seekTip.style.left = `${x}px`;
+  seekBar.classList.add('hovering');
+}
+
+seekBar.addEventListener('pointerdown', (event) => {
+  if (!hasPlayableMedia() || event.button !== 0) return;
+  event.preventDefault();
+  seekDragging = true;
+  seekBar.setPointerCapture(event.pointerId);
+  seekBar.classList.add('dragging');
+  const fraction = seekFractionFor(event);
+  renderSeekHover(fraction);
+  renderTime({ previewSeconds: fraction * mediaDuration() });
+});
+
+seekBar.addEventListener('pointermove', (event) => {
+  if (!hasPlayableMedia()) return;
+  const fraction = seekFractionFor(event);
+  renderSeekHover(fraction);
+  if (seekDragging) renderTime({ previewSeconds: fraction * mediaDuration() });
+});
+
+function finishSeekDrag(event, commit) {
+  if (!seekDragging) return;
+  seekDragging = false;
+  seekBar.classList.remove('dragging');
+  if (seekBar.hasPointerCapture?.(event.pointerId)) seekBar.releasePointerCapture(event.pointerId);
+  if (commit) seekTo(seekFractionFor(event) * mediaDuration());
+  else renderTime();
+}
+
+seekBar.addEventListener('pointerup', (event) => finishSeekDrag(event, true));
+seekBar.addEventListener('pointercancel', (event) => finishSeekDrag(event, false));
+seekBar.addEventListener('pointerleave', () => {
+  if (!seekDragging) seekBar.classList.remove('hovering');
+});
+
+// 音量：记在这台电脑上；拖条、点小喇叭、↑↓ 都走这里。
+function renderVolume() {
+  const level = videoPlayer.muted ? 0 : videoPlayer.volume;
+  volumeFill.style.transform = `scaleX(${level})`;
+  muteButton.classList.toggle('muted', level === 0);
+  muteButton.classList.toggle('quiet', level > 0 && level < 0.5);
+  muteButton.setAttribute('aria-label', level === 0 ? 'Unmute' : 'Mute');
+  muteButton.title = level === 0 ? 'Unmute (M)' : 'Mute (M)';
+  volumeSlider.setAttribute('aria-valuenow', String(Math.round(level * 100)));
+}
+
+function setVolume(level, { osd = false } = {}) {
+  const value = Math.round(clamp01(level) * 100) / 100;
+  videoPlayer.volume = value;
+  videoPlayer.muted = value === 0;
+  localStorage.setItem(STORAGE.volume, String(value));
+  localStorage.setItem(STORAGE.muted, String(videoPlayer.muted));
+  if (osd) showVolumeOsd();
+}
+
+function toggleMute() {
+  if (videoPlayer.muted || videoPlayer.volume === 0) {
+    if (videoPlayer.volume === 0) videoPlayer.volume = 0.5;
+    videoPlayer.muted = false;
+  } else {
+    videoPlayer.muted = true;
+  }
+  localStorage.setItem(STORAGE.volume, String(videoPlayer.volume));
+  localStorage.setItem(STORAGE.muted, String(videoPlayer.muted));
+  showVolumeOsd();
+}
+
+function showVolumeOsd() {
+  const level = videoPlayer.muted ? 0 : videoPlayer.volume;
+  showOsd({ main: level === 0 ? 'Muted' : `${Math.round(level * 100)}`, meter: level, label: 'Volume' });
+}
+
+function volumeFractionFor(event) {
+  const rect = volumeSlider.getBoundingClientRect();
+  return rect.width ? clamp01((event.clientX - rect.left) / rect.width) : 0;
+}
+
+volumeSlider.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  volumeDragging = true;
+  volumeSlider.setPointerCapture(event.pointerId);
+  setVolume(volumeFractionFor(event));
+});
+volumeSlider.addEventListener('pointermove', (event) => {
+  if (volumeDragging) setVolume(volumeFractionFor(event));
+});
+['pointerup', 'pointercancel'].forEach((type) => volumeSlider.addEventListener(type, (event) => {
+  volumeDragging = false;
+  if (volumeSlider.hasPointerCapture?.(event.pointerId)) volumeSlider.releasePointerCapture(event.pointerId);
+}));
+volumeSlider.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  setVolume((videoPlayer.muted ? 0 : videoPlayer.volume) + (event.deltaY < 0 ? 0.05 : -0.05), { osd: true });
+}, { passive: false });
+
+muteButton.addEventListener('click', () => {
+  muteButton.blur();
+  toggleMute();
+});
+playButton.addEventListener('click', () => {
+  playButton.blur();
+  void togglePlay();
+});
+
+// 屏中间偏上的一小块提示：快进快退、音量。不说话，一秒就走。
+function showOsd({ main, sub = '', label = '', meter = null }) {
+  screenOsd.replaceChildren();
+  if (label) {
+    const labelNode = document.createElement('small');
+    labelNode.textContent = label;
+    screenOsd.append(labelNode);
+  }
+  const mainNode = document.createElement('strong');
+  mainNode.textContent = main;
+  screenOsd.append(mainNode);
+  if (meter !== null) {
+    const bar = document.createElement('span');
+    bar.className = 'osd-meter';
+    const fill = document.createElement('i');
+    fill.style.transform = `scaleX(${clamp01(meter)})`;
+    bar.append(fill);
+    screenOsd.append(bar);
+  }
+  if (sub) {
+    const subNode = document.createElement('span');
+    subNode.className = 'osd-sub';
+    subNode.textContent = sub;
+    screenOsd.append(subNode);
+  }
+  screenOsd.classList.add('visible');
+  clearTimeout(osdTimer);
+  osdTimer = setTimeout(() => screenOsd.classList.remove('visible'), 950);
+}
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await cinemaWorkspace.requestFullscreen();
+  } catch (error) {
+    setPlayerNotice(`Full screen could not open: ${error.message}`, true);
+  }
+}
+
+// 两个小菜单：CC（字幕轨）和 Aa（侧边那列的字号）。真正的字幕选择还是那个隐藏的 <select>，菜单只是它的脸。
+function closeMenus() {
+  if (!openMenu) return;
+  openMenu.menu.hidden = true;
+  openMenu.button.setAttribute('aria-expanded', 'false');
+  openMenu.button.classList.remove('open');
+  openMenu = null;
+}
+
+function toggleMenu(button, menu, render) {
+  const wasOpen = openMenu?.menu === menu;
+  closeMenus();
+  if (wasOpen) return;
+  render();
+  menu.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  button.classList.add('open');
+  openMenu = { button, menu };
+  showScreenActions();
+}
+
+function menuHeading(text) {
+  const heading = document.createElement('p');
+  heading.className = 'ctl-menu-heading';
+  heading.textContent = text;
+  return heading;
+}
+
+function menuItem(text, { checked = false, disabled = false, onSelect, extraClass = '' }) {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.className = `ctl-menu-item ${extraClass}`.trim();
+  item.setAttribute('role', 'menuitemradio');
+  item.setAttribute('aria-checked', String(checked));
+  item.disabled = disabled;
+  const label = document.createElement('span');
+  label.textContent = text;
+  item.append(label);
+  item.addEventListener('click', () => {
+    closeMenus();
+    onSelect();
+  });
+  return item;
+}
+
+function renderCcMenu() {
+  ccMenu.replaceChildren(menuHeading('Subtitles'));
+  for (const option of subtitleSelect.options) {
+    ccMenu.append(menuItem(option.textContent, {
+      checked: option.value === subtitleSelect.value,
+      disabled: subtitleSelect.disabled,
+      onSelect: () => {
+        if (subtitleSelect.value === option.value) return;
+        subtitleSelect.value = option.value;
+        subtitleSelect.dispatchEvent(new Event('change'));
+        syncCcControl();
+      }
+    }));
+  }
+  const rule = document.createElement('hr');
+  ccMenu.append(rule, menuItem('Load a local SRT / VTT…', {
+    disabled: addSubtitleButton.disabled,
+    extraClass: 'quiet',
+    onSelect: () => addSubtitleButton.click()
+  }));
+}
+
+function syncCcControl() {
+  const on = subtitleSelect.value !== 'off';
+  ccButton.classList.toggle('active', on);
+  ccButton.title = on
+    ? `Subtitles · ${subtitleSelect.selectedOptions[0]?.textContent || 'on'}`
+    : 'Subtitles · off';
+  if (openMenu?.menu === ccMenu) renderCcMenu();
+}
+
+function renderSizeMenu() {
+  sizeMenu.replaceChildren(menuHeading('Message size'));
+  for (const [key, size] of Object.entries(DANMAKU_SIZES)) {
+    sizeMenu.append(menuItem(size.label, {
+      checked: key === danmakuSize,
+      extraClass: `size-${key}`,
+      onSelect: () => {
+        danmakuSize = key;
+        localStorage.setItem(STORAGE.danmakuSize, danmakuSize);
+        applyDanmakuSize();
+      }
+    }));
+  }
+}
+
+ccButton.addEventListener('click', () => toggleMenu(ccButton, ccMenu, renderCcMenu));
+danmakuSizeButton.addEventListener('click', () => toggleMenu(danmakuSizeButton, sizeMenu, renderSizeMenu));
+document.addEventListener('pointerdown', (event) => {
+  if (openMenu && !openMenu.menu.contains(event.target) && !openMenu.button.contains(event.target)) closeMenus();
+});
+
+// 点画面：播放/暂停；双击：全屏。
+videoPlayer.addEventListener('click', () => {
+  closeMenus();
+  void togglePlay();
+});
+videoPlayer.addEventListener('dblclick', (event) => {
+  event.preventDefault();
+  void toggleFullscreen();
+});
+
+// 键盘。正在输入框里打字时全都不管（除了 Esc 退出输入框）。
+function isTypingTarget(target) {
+  return target instanceof HTMLElement
+    && (target.isContentEditable || Boolean(target.closest('input, textarea, select')));
+}
+
+function focusComposer() {
+  if (quickComposer.hidden) {
+    if (roomIsWritable()) {
+      setSidebarOpen(true);
+      sidebarMessageInput.focus();
+    } else {
+      showOsd({ main: 'No room is open', sub: 'Open a room to say something here' });
+    }
+    return;
+  }
+  showScreenActions();
+  quickMessageInput.focus();
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (isTypingTarget(event.target)) {
+    if (event.key === 'Escape' && event.target === quickMessageInput) quickMessageInput.blur();
+    return;
+  }
+  if (document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape' && openMenu) {
+    closeMenus();
+    return;
+  }
+  const onButton = event.target instanceof HTMLElement && Boolean(event.target.closest('button, summary, a'));
+  if (event.key === 'Enter' && onButton) return;
+  if (!activeMediaId) return;
+
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  switch (key) {
+    case ' ':
+      if (onButton) event.target.blur();
+      void togglePlay();
+      break;
+    case 'ArrowLeft':
+      seekBy(event.shiftKey ? -30 : -5);
+      break;
+    case 'ArrowRight':
+      seekBy(event.shiftKey ? 30 : 5);
+      break;
+    case 'ArrowUp':
+      setVolume((videoPlayer.muted ? 0 : videoPlayer.volume) + 0.05, { osd: true });
+      break;
+    case 'ArrowDown':
+      setVolume((videoPlayer.muted ? 0 : videoPlayer.volume) - 0.05, { osd: true });
+      break;
+    case 'f':
+      void toggleFullscreen();
+      break;
+    case 'm':
+      toggleMute();
+      break;
+    case 'Enter':
+      focusComposer();
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+});
+
+quickMessageInput.addEventListener('focus', () => showScreenActions());
+quickMessageInput.addEventListener('blur', () => showScreenActions());
+
+videoPlayer.addEventListener('volumechange', renderVolume);
+videoPlayer.addEventListener('durationchange', () => renderTime());
+videoPlayer.addEventListener('progress', renderBuffered);
+videoPlayer.addEventListener('emptied', () => {
+  renderTime();
+  renderBuffered();
+  renderPlayState();
+});
+
+{
+  const storedVolume = Number(localStorage.getItem(STORAGE.volume));
+  videoPlayer.volume = Number.isFinite(storedVolume) && localStorage.getItem(STORAGE.volume) !== null ? clamp01(storedVolume) : 1;
+  videoPlayer.muted = localStorage.getItem(STORAGE.muted) === 'true';
+  renderVolume();
+  renderPlayState();
+  renderTime();
+}
+
 rescanButton.addEventListener('click', () => refreshLibrary({ rescan: true }));
 libraryToggle.addEventListener('click', () => {
   setLibraryCollapsed(!librarySection.classList.contains('collapsed'));
@@ -1818,14 +2312,6 @@ senderNameInput.addEventListener('keydown', (event) => {
     saveViewerName({ collapse: true });
     senderNameInput.blur();
   }
-});
-
-danmakuSizeButton.addEventListener('click', (event) => {
-  const order = Object.keys(DANMAKU_SIZES);
-  danmakuSize = order[(order.indexOf(danmakuSize) + 1) % order.length];
-  localStorage.setItem(STORAGE.danmakuSize, danmakuSize);
-  applyDanmakuSize();
-  event.currentTarget.blur();
 });
 
 videoPlayer.textTracks?.addEventListener?.('change', () => {
@@ -1866,6 +2352,8 @@ quickComposer.addEventListener('submit', async (event) => {
   event.preventDefault();
   const content = quickMessageInput.value;
   quickMessageInput.value = '';
+  // 回车发出去就回到片子上（再按回车又能说）；空着按回车也一样退出来。
+  quickMessageInput.blur();
   await sendRoomMessage(content);
 });
 
@@ -1876,22 +2364,20 @@ sidebarComposer.addEventListener('submit', async (event) => {
   await sendRoomMessage(content);
 });
 
-fullscreenButton.addEventListener('click', async (event) => {
-  const button = event.currentTarget; // await 之后 event.currentTarget 就是 null 了
-  try {
-    if (document.fullscreenElement === cinemaWorkspace) await document.exitFullscreen();
-    else await cinemaWorkspace.requestFullscreen();
-  } catch (error) {
-    setPlayerNotice(`Full screen could not open: ${error.message}`, true);
-  } finally {
-    button.blur();
-  }
+fullscreenButton.addEventListener('click', () => {
+  fullscreenButton.blur();
+  void toggleFullscreen();
 });
 
 document.addEventListener('fullscreenchange', () => {
   const active = document.fullscreenElement === cinemaWorkspace;
-  fullscreenButton.setAttribute('title', active ? 'Exit full screen' : 'Cinema full screen');
+  cinemaWorkspace.classList.toggle('is-fullscreen', active);
+  fullscreenButton.setAttribute('title', active ? 'Exit full screen (F)' : 'Full screen (F)');
   fullscreenButton.setAttribute('aria-label', active ? 'Exit full screen' : 'Cinema full screen');
+  // 全屏里没有下面那条 dock，输入框搬进控制条中间，鼠标一动或按回车就在；退出全屏再搬回去。
+  if (active) composerSlot.append(quickComposer);
+  else danmakuDock.prepend(quickComposer);
+  closeMenus();
   showScreenActions();
 });
 
@@ -1919,6 +2405,8 @@ videoPlayer.addEventListener('error', () => {
 });
 
 videoPlayer.addEventListener('loadedmetadata', () => {
+  renderTime();
+  renderPlayState();
   if (!activeMediaId) return;
   activeMediaPlayable = true;
   const activeItem = currentMedia();
@@ -1968,14 +2456,20 @@ videoPlayer.addEventListener('loadedmetadata', () => {
 });
 
 videoPlayer.addEventListener('timeupdate', () => {
+  if (!seekDragging) renderTime();
+  renderBuffered();
   processTimeline();
   savePlaybackProgress();
 });
 videoPlayer.addEventListener('play', () => {
+  renderPlayState();
+  showScreenActions();
   setOverlayMotion(true);
   schedulePlaybackSync();
 });
 videoPlayer.addEventListener('pause', () => {
+  renderPlayState();
+  showScreenActions();
   setOverlayMotion(false);
   savePlaybackProgress({ force: true });
   schedulePlaybackSync();
