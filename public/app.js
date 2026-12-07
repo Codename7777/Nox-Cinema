@@ -325,6 +325,9 @@ function currentMedia() {
 }
 
 function removeSubtitleTracks({ revokeObjects = true } = {}) {
+  // 12/6：换片子以后屏幕上还挂着上一部（The Post）的字幕。光拔掉 <track>，Safari 里那条 TextTrack
+  // 还是 showing，旧的字照样画。拔之前先把所有字幕轨关掉。
+  Array.from(videoPlayer.textTracks || []).forEach((t) => { try { t.mode = 'disabled'; } catch {} });
   videoPlayer.querySelectorAll('track[data-owc-subtitle]').forEach((track) => track.remove());
   if (revokeObjects) {
     activeSubtitleObjectUrls.forEach((url) => URL.revokeObjectURL(url));
