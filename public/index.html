@@ -19,7 +19,9 @@
         <div class="player-stage" id="playerStage">
           <div class="screen-frame" id="screenFrame">
             <video id="videoPlayer" controls preload="metadata" playsinline></video>
+            <div class="subtitle-overlay" id="subtitleOverlay" aria-live="off"></div>
             <div class="danmaku-layer" id="danmakuLayer" aria-hidden="true"></div>
+            <div class="danmaku-stack" id="danmakuStack" aria-live="polite"></div>
             <div class="screen-placeholder" id="screenPlaceholder">
               <span class="placeholder-icon" aria-hidden="true">▶</span>
               <strong>The screen is waiting</strong>
@@ -41,6 +43,7 @@
             <button class="danmaku-toggle" id="danmakuToggle" type="button" aria-pressed="true">
               Danmaku on
             </button>
+            <button class="danmaku-size" id="danmakuSizeButton" type="button" title="Danmaku and subtitle text size">Aa · M</button>
             <div class="subtitle-picker" id="subtitlePicker">
               <label for="subtitleSelect">CC</label>
               <select id="subtitleSelect" aria-label="Subtitle track" disabled>

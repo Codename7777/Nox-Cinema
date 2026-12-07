@@ -143,6 +143,9 @@ const playerMessage = document.querySelector('#playerMessage');
 const fullscreenButton = document.querySelector('#fullscreenButton');
 const danmakuLayer = document.querySelector('#danmakuLayer');
 const danmakuToggle = document.querySelector('#danmakuToggle');
+const danmakuSizeButton = document.querySelector('#danmakuSizeButton');
+const danmakuStack = document.querySelector('#danmakuStack');
+const subtitleOverlay = document.querySelector('#subtitleOverlay');
 const subtitleSelect = document.querySelector('#subtitleSelect');
 const addSubtitleButton = document.querySelector('#addSubtitleButton');
 const subtitleFileInput = document.querySelector('#subtitleFileInput');
@@ -178,6 +181,7 @@ const sessionList = document.querySelector('#sessionList');
 
 const STORAGE = {
   danmaku: 'owc-danmaku-enabled',
+  danmakuSize: 'owc-danmaku-size',
   senderName: 'owc-sender-name',
   playbackProgress: 'owc-playback-progress-v1',
   subtitleChoices: 'owc-subtitle-choices-v1',
@@ -200,7 +204,22 @@ let messagePollToken = 0;
 let pendingSeekMs = null;
 let timelineShown = new Set();
 let lastTimelineMs = -1;
-let danmakuLane = 0;
+// 屏幕上的话怎么出现——改这一行就换：
+//   'stack'  左边偏下一列，像直播间的评论：新的从底下冒出来把旧的往上推，按字数停一会儿再慢慢淡掉（12/6 她选的）
+//   'scroll' 从右往左飘的老式弹幕
+const DANMAKU_DISPLAY_MODE = 'stack';
+// 一条短弹幕横穿整个屏幕的秒数。速度 = 屏宽 / 这个数，所以同一屏上每条一样快、不会追尾；
+// 长的多走自己那段长度，自然多停一会儿。
+const DANMAKU_CROSS_SECONDS = 9;
+const DANMAKU_SIZES = { s: 0.85, m: 1, l: 1.2 };
+const danmakuLaneTails = [];
+const danmakuAnimations = new Set();
+// 侧边一列：最多几条同时在屏上；每条停 4 秒 + 每字 0.25 秒（最多 15 秒），只在片子播着时倒数。
+const STACK_MAX_VISIBLE = 5;
+const STACK_GAP_PX = 10;
+const STACK_FADE_MS = 1400;
+const stackEntries = [];
+let danmakuSize = DANMAKU_SIZES[localStorage.getItem(STORAGE.danmakuSize)] ? localStorage.getItem(STORAGE.danmakuSize) : 'm';
 let playbackSyncTimer = null;
 let controlsHideTimer = null;
 let lastProgressWriteAt = 0;
@@ -329,6 +348,7 @@ function removeSubtitleTracks({ revokeObjects = true } = {}) {
   // 还是 showing，旧的字照样画。拔之前先把所有字幕轨关掉。
   Array.from(videoPlayer.textTracks || []).forEach((t) => { try { t.mode = 'disabled'; } catch {} });
   videoPlayer.querySelectorAll('track[data-owc-subtitle]').forEach((track) => track.remove());
+  renderSubtitleOverlay();
   if (revokeObjects) {
     activeSubtitleObjectUrls.forEach((url) => URL.revokeObjectURL(url));
     activeSubtitleObjectUrls = [];
@@ -468,8 +488,12 @@ function appendSubtitleTrack({ src, label, language = 'und' }) {
   element.srclang = language;
   element.src = src;
   element.default = true;
+  // 字幕不让浏览器自己画（::cue 在 Safari 里调不了大小，还会被进度条压住），
+  // 轨道设成 hidden，cuechange 时画到 #subtitleOverlay 上，位置大小都归我们管。
+  element.track.addEventListener('cuechange', renderSubtitleOverlay);
   element.addEventListener('load', () => {
-    element.track.mode = 'showing';
+    element.track.mode = 'hidden';
+    renderSubtitleOverlay();
   }, { once: true });
   element.addEventListener('error', () => {
     setPlayerNotice('The subtitle track could not be loaded.', true);
@@ -477,11 +501,38 @@ function appendSubtitleTrack({ src, label, language = 'und' }) {
   videoPlayer.append(element);
   queueMicrotask(() => {
     try {
-      element.track.mode = 'showing';
+      element.track.mode = 'hidden';
     } catch {
       // The load listener will enable it when the browser finishes parsing WebVTT.
     }
   });
+}
+
+function ownSubtitleTrack() {
+  const element = videoPlayer.querySelector('track[data-owc-subtitle]');
+  return element?.track || null;
+}
+
+function renderSubtitleOverlay() {
+  const track = ownSubtitleTrack();
+  const cues = track && track.mode !== 'disabled' ? Array.from(track.activeCues || []) : [];
+  subtitleOverlay.replaceChildren();
+  for (const cue of cues) {
+    const line = document.createElement('div');
+    line.className = 'subtitle-cue';
+    if (typeof cue.getCueAsHTML === 'function') line.append(cue.getCueAsHTML());
+    else line.textContent = cue.text || '';
+    subtitleOverlay.append(line);
+  }
+  // 字幕超过两行时，侧边那列往上让（读一次高度，只在换句时发生）。
+  const extra = cues.length ? Math.max(0, subtitleOverlay.offsetHeight - subtitleReserveHeight()) : 0;
+  screenFrame.style.setProperty('--subtitle-extra', `${Math.round(extra)}px`);
+}
+
+function subtitleReserveHeight() {
+  // 和 styles.css 里 --subtitle-reserve 一致：两行字幕的高度 = 字号 × 2.9。
+  const fontSize = parseFloat(getComputedStyle(subtitleOverlay).fontSize);
+  return Number.isFinite(fontSize) ? fontSize * 2.9 : 0;
 }
 
 function renderSubtitleOptions(item, { localLabel = null, selectedValue = 'off' } = {}) {
@@ -825,24 +876,185 @@ function renderUnread() {
 }
 
 function clearDanmaku() {
+  danmakuAnimations.forEach((animation) => animation.cancel());
+  danmakuAnimations.clear();
+  danmakuLaneTails.length = 0;
   danmakuLayer.replaceChildren();
+  stackEntries.forEach((entry) => clearTimeout(entry.timer));
+  stackEntries.length = 0;
+  danmakuStack.replaceChildren();
+}
+
+function danmakuModeFor() {
+  return DANMAKU_DISPLAY_MODE === 'scroll' ? 'scroll' : 'stack';
+}
+
+function buildDanmakuText(node, message) {
+  const sender = document.createElement('b');
+  sender.textContent = message.senderName;
+  const content = document.createElement('span');
+  content.textContent = message.content;
+  node.append(sender, content);
 }
 
 function spawnDanmaku(message) {
   if (!danmakuEnabled || !selectedRoom) return;
+  if (danmakuModeFor(message) === 'stack') pushStackMessage(message);
+  else spawnScrollingDanmaku(message);
+}
+
+// 12/6 她说全屏看弹幕“像动态模糊、帧率低、看不清”。以前是 CSS keyframes 走 100vw+自身宽，
+// 8–15 秒走完：大屏上每秒三四百像素，再加 5px 的发光阴影，字一动就糊；轨道按 %5 轮流排，会叠。
+// 现在：Web Animations 只动 translate3d（合成器线程，不碰布局），速度按屏宽定（屏宽 / 9 秒），
+// 每条一样快不追尾；轨道按真实字高排，空出来才放下一条。
+function spawnScrollingDanmaku(message) {
   const node = document.createElement('div');
   node.className = `danmaku-item sender-${message.senderKind || 'user'}`;
-  node.style.setProperty('--lane', String(danmakuLane % 5));
-  node.style.setProperty('--travel-seconds', String(Math.min(15, 8 + message.content.length * 0.08)));
-  danmakuLane += 1;
-
-  const sender = document.createElement('b');
-  sender.textContent = `${message.senderName}:`;
-  const content = document.createElement('span');
-  content.textContent = message.content;
-  node.append(sender, content);
-  node.addEventListener('animationend', () => node.remove(), { once: true });
+  buildDanmakuText(node, message);
+  const layerWidth = danmakuLayer.clientWidth;
+  node.style.transform = `translate3d(${layerWidth}px, 0, 0)`;
   danmakuLayer.append(node);
+
+  // 唯一一次读尺寸：刚放进去的这条有多宽多高。
+  const itemWidth = node.offsetWidth;
+  const laneHeight = node.offsetHeight * 1.12;
+  const laneCount = Math.max(1, Math.floor(danmakuLayer.clientHeight / laneHeight));
+  const speed = Math.max(1, layerWidth) / DANMAKU_CROSS_SECONDS; // px / s
+  const gap = Math.max(24, laneHeight);
+
+  let lane = 0;
+  let bestWait = Infinity;
+  for (let index = 0; index < laneCount; index += 1) {
+    const tail = danmakuLaneTails[index];
+    // 这条轨上一条的尾巴还要多久离开右边缘（按动画自己的时钟算，暂停也准）。
+    const wait = tail && tail.animation.playState !== 'finished' && tail.animation.playState !== 'idle'
+      ? tail.clearMs - (tail.animation.currentTime || 0)
+      : -Infinity;
+    if (wait <= 0) { lane = index; bestWait = wait; break; }
+    if (wait < bestWait) { lane = index; bestWait = wait; }
+  }
+
+  const y = Math.round(lane * laneHeight);
+  const durationMs = ((layerWidth + itemWidth) / speed) * 1000;
+  const animation = node.animate([
+    { transform: `translate3d(${layerWidth}px, ${y}px, 0)` },
+    { transform: `translate3d(${-itemWidth}px, ${y}px, 0)` }
+  ], { duration: durationMs, easing: 'linear', fill: 'forwards' });
+  node.style.transform = `translate3d(${layerWidth}px, ${y}px, 0)`;
+  danmakuLaneTails[lane] = { animation, clearMs: ((itemWidth + gap) / speed) * 1000 };
+  danmakuAnimations.add(animation);
+  animation.addEventListener('finish', () => {
+    danmakuAnimations.delete(animation);
+    node.remove();
+  }, { once: true });
+}
+
+function stackLifetimeMs(text) {
+  return Math.min(15, 4 + 0.25 * Array.from(String(text || '')).length) * 1000;
+}
+
+// 侧边一列的排版：每条是一个绝对定位的槽，只改它的 translate3d（CSS transition 走合成器），
+// 新的在最底下，旧的按高度往上叠。高度只在放进来、换字号、换窗口大小时量一次。
+function layoutStack({ measure = false } = {}) {
+  const limit = danmakuStack.clientHeight;
+  let offset = 0;
+  for (let index = stackEntries.length - 1; index >= 0; index -= 1) {
+    const entry = stackEntries[index];
+    if (measure || !entry.height) entry.height = entry.slot.offsetHeight;
+    entry.slot.style.transform = `translate3d(0, ${-offset}px, 0)`;
+    offset += entry.height + STACK_GAP_PX;
+    // 顶出这一列的高度、或者超过条数的，最老的先走。
+    const overflow = offset - STACK_GAP_PX > limit || stackEntries.length - index > STACK_MAX_VISIBLE;
+    if (overflow && !entry.leaving) fadeStackEntry(entry, { quick: true });
+  }
+}
+
+function pushStackMessage(message) {
+  const slot = document.createElement('div');
+  slot.className = 'stack-slot';
+  const item = document.createElement('div');
+  item.className = `stack-item sender-${message.senderKind || 'user'}`;
+  buildDanmakuText(item, message);
+  slot.append(item);
+  slot.style.transform = 'translate3d(0, 0, 0)';
+  danmakuStack.append(slot);
+
+  // 新的比上面那条晚走：最老的总是先淡掉，中间不会空出洞。
+  const older = stackEntries.findLast((entry) => !entry.leaving);
+  const entry = {
+    slot,
+    item,
+    height: 0,
+    leaving: false,
+    timer: null,
+    remainingMs: Math.max(stackLifetimeMs(message.content), (older ? stackRemainingMs(older) : 0) + 300),
+    startedAt: 0
+  };
+  stackEntries.push(entry);
+  layoutStack();
+  item.animate([
+    { opacity: 0, transform: 'translate3d(0, 14px, 0) scale(0.98)' },
+    { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }
+  ], { duration: 360, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' });
+  if (!videoPlayer.paused) startStackTimer(entry);
+}
+
+function stackRemainingMs(entry) {
+  return entry.timer ? Math.max(0, entry.remainingMs - (performance.now() - entry.startedAt)) : entry.remainingMs;
+}
+
+function startStackTimer(entry) {
+  if (entry.leaving || entry.timer) return;
+  entry.startedAt = performance.now();
+  entry.timer = setTimeout(() => fadeStackEntry(entry), entry.remainingMs);
+}
+
+function holdStackTimer(entry) {
+  if (!entry.timer) return;
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  entry.remainingMs = Math.max(0, entry.remainingMs - (performance.now() - entry.startedAt));
+}
+
+function fadeStackEntry(entry, { quick = false } = {}) {
+  if (entry.leaving) return;
+  entry.leaving = true;
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  // 到点的慢慢淡掉；被新话挤出去的（超条数、超高度）快一点走，别在上面挂着。
+  const animation = entry.item.animate(quick ? [
+    { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+    { opacity: 0, transform: 'translate3d(0, -12px, 0)' }
+  ] : [
+    { opacity: 1 },
+    { opacity: 0 }
+  ], { duration: quick ? 520 : STACK_FADE_MS, easing: quick ? 'ease-out' : 'ease-in', fill: 'forwards' });
+  animation.addEventListener('finish', () => {
+    const index = stackEntries.indexOf(entry);
+    if (index >= 0) stackEntries.splice(index, 1);
+    entry.slot.remove();
+    layoutStack();
+  }, { once: true });
+}
+
+function setOverlayMotion(playing) {
+  for (const animation of danmakuAnimations) {
+    if (playing && animation.playState === 'paused') animation.play();
+    else if (!playing && animation.playState === 'running') animation.pause();
+  }
+  // 侧边那列：暂停时都停住不走，她可以慢慢读；接着播再倒数。
+  for (const entry of stackEntries) {
+    if (playing) startStackTimer(entry);
+    else holdStackTimer(entry);
+  }
+}
+
+function applyDanmakuSize() {
+  screenFrame.style.setProperty('--overlay-scale', String(DANMAKU_SIZES[danmakuSize]));
+  danmakuSizeButton.textContent = `Aa · ${danmakuSize.toUpperCase()}`;
+  // 字号变了，字幕让位的高度、侧边那列每条的高度都重算。
+  renderSubtitleOverlay();
+  layoutStack({ measure: true });
 }
 
 function updateDanmakuControls() {
@@ -1502,10 +1714,17 @@ function startMessagePolling() {
         const payload = await fetchJson(`/api/rooms/${activeRoom.id}/messages`);
         const existingIds = new Set(messages.map((message) => message.id));
         const incoming = (payload.messages || []).filter((message) => !existingIds.has(message.id));
+        // 以前每秒都把整个房间面板和消息列表重建一遍（再长的房间也一样），主线程每秒一次布局；
+        // 现在只有真有新话、或房间状态变了才重画。
+        const roomChanged = !selectedRoom
+          || selectedRoom.id !== payload.room.id
+          || selectedRoom.status !== payload.room.status
+          || selectedRoom.endedAt !== payload.room.endedAt;
+        const countChanged = (payload.messages || []).length !== messages.length;
         messages = payload.messages || [];
         selectedRoom = payload.room;
         activeRoom = payload.room.status === 'active' ? payload.room : null;
-        renderRoomState();
+        if (incoming.length || roomChanged || countChanged) renderRoomState();
 
         for (const message of incoming) {
           timelineShown.add(message.id);
@@ -1601,6 +1820,21 @@ senderNameInput.addEventListener('keydown', (event) => {
   }
 });
 
+danmakuSizeButton.addEventListener('click', (event) => {
+  const order = Object.keys(DANMAKU_SIZES);
+  danmakuSize = order[(order.indexOf(danmakuSize) + 1) % order.length];
+  localStorage.setItem(STORAGE.danmakuSize, danmakuSize);
+  applyDanmakuSize();
+  event.currentTarget.blur();
+});
+
+videoPlayer.textTracks?.addEventListener?.('change', () => {
+  // Safari 自带的 CC 菜单会把轨道切回 showing；切回 hidden，照样由我们来画。
+  const track = ownSubtitleTrack();
+  if (track && track.mode === 'showing') track.mode = 'hidden';
+  renderSubtitleOverlay();
+});
+
 danmakuToggle.addEventListener('click', () => {
   danmakuEnabled = !danmakuEnabled;
   localStorage.setItem(STORAGE.danmaku, String(danmakuEnabled));
@@ -1643,13 +1877,14 @@ sidebarComposer.addEventListener('submit', async (event) => {
 });
 
 fullscreenButton.addEventListener('click', async (event) => {
+  const button = event.currentTarget; // await 之后 event.currentTarget 就是 null 了
   try {
     if (document.fullscreenElement === cinemaWorkspace) await document.exitFullscreen();
     else await cinemaWorkspace.requestFullscreen();
   } catch (error) {
     setPlayerNotice(`Full screen could not open: ${error.message}`, true);
   } finally {
-    event.currentTarget.blur();
+    button.blur();
   }
 });
 
@@ -1736,8 +1971,12 @@ videoPlayer.addEventListener('timeupdate', () => {
   processTimeline();
   savePlaybackProgress();
 });
-videoPlayer.addEventListener('play', schedulePlaybackSync);
+videoPlayer.addEventListener('play', () => {
+  setOverlayMotion(true);
+  schedulePlaybackSync();
+});
 videoPlayer.addEventListener('pause', () => {
+  setOverlayMotion(false);
   savePlaybackProgress({ force: true });
   schedulePlaybackSync();
 });
@@ -1755,7 +1994,19 @@ setInterval(() => {
   if (activeRoom && !videoPlayer.paused) schedulePlaybackSync();
 }, 3000);
 
+if ('ResizeObserver' in window) {
+  let lastFrameSize = '';
+  new ResizeObserver(() => {
+    const size = `${screenFrame.clientWidth}x${screenFrame.clientHeight}`;
+    if (size === lastFrameSize) return;
+    lastFrameSize = size;
+    renderSubtitleOverlay();
+    layoutStack({ measure: true });
+  }).observe(screenFrame);
+}
+
 updateDanmakuControls();
+applyDanmakuSize();
 setSidebarView('messages');
 setLibraryCollapsed(localStorage.getItem(STORAGE.libraryCollapsed) === 'true', { persist: false });
 window.addEventListener('resize', syncLibraryBrowseHeight);

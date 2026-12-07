@@ -402,44 +402,122 @@ video::cue(.en) {
   font-size: 0.58rem;
 }
 
+/* 12/6 屏上的字：弹幕、侧边一列、字幕都按屏幕（screen-frame 容器）的宽度缩放，全屏也一样。
+   --controls-safe 给浏览器自带的进度条留出来，字幕和侧边那列都在它上面。 */
+.screen-frame {
+  container-type: inline-size;
+  --overlay-scale: 1;
+  --controls-safe: 92px;
+  --danmaku-font: calc(clamp(22px, 2.2cqw, 40px) * var(--overlay-scale));
+  --subtitle-font: calc(clamp(28px, 3cqw, 56px) * var(--overlay-scale));
+  /* 两行字幕的高度；app.js 的 subtitleReserveHeight() 用同一个 2.9 */
+  --subtitle-reserve: calc(var(--subtitle-font) * 2.9);
+  --overlay-outline:
+    0.045em 0.045em 0 rgba(0, 0, 0, 0.88),
+    -0.045em 0.045em 0 rgba(0, 0, 0, 0.88),
+    0.045em -0.045em 0 rgba(0, 0, 0, 0.88),
+    -0.045em -0.045em 0 rgba(0, 0, 0, 0.88),
+    0 0.06em 0.28em rgba(0, 0, 0, 0.5);
+}
+
+.subtitle-overlay {
+  position: absolute;
+  z-index: 11;
+  right: 7%;
+  bottom: var(--controls-safe);
+  left: 7%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  color: #fff;
+  font-size: var(--subtitle-font);
+  font-weight: 650;
+  line-height: 1.3;
+  text-align: center;
+  text-shadow: var(--overlay-outline);
+  white-space: pre-line;
+  pointer-events: none;
+}
+
+.subtitle-cue .en {
+  color: rgba(232, 240, 250, 0.94);
+  font-size: 0.8em;
+  font-weight: 550;
+}
+
 .danmaku-layer {
   position: absolute;
   z-index: 10;
-  inset: 4% 2% 20%;
+  inset: 3% 0 calc(var(--controls-safe) + var(--subtitle-reserve) + 12px);
   overflow: hidden;
   pointer-events: none;
 }
 
 .danmaku-item {
   position: absolute;
-  top: calc(var(--lane) * 12% + 2%);
-  left: 100%;
-  display: flex;
-  gap: 0.4rem;
-  width: max-content;
-  max-width: 78%;
-  padding: 0.28rem 0.52rem;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.34);
+  top: 0;
+  left: 0;
   color: #fff;
-  font-size: clamp(0.72rem, 1.1vw, 0.95rem);
-  line-height: 1.2;
-  text-shadow: 0 1px 3px #000, 0 0 5px #000;
-  animation: danmaku-travel calc(var(--travel-seconds) * 1s) linear forwards;
+  font-size: var(--danmaku-font);
+  font-weight: 700;
+  line-height: 1.25;
+  text-shadow: var(--overlay-outline);
+  white-space: nowrap;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.danmaku-item b,
+.stack-item b {
+  margin-right: 0.5em;
+  color: #eadcbf;
+  font-size: 0.62em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  vertical-align: 0.14em;
+}
+
+.danmaku-item.sender-ai b,
+.stack-item.sender-ai b {
+  color: #d9b56c;
+}
+
+/* 侧边一列：左边偏下，字幕上方。每条是一个槽（只动 transform 往上推），里面是半透明的深色圆角条。 */
+.danmaku-stack {
+  position: absolute;
+  z-index: 12;
+  top: 24%;
+  bottom: calc(var(--controls-safe) + var(--subtitle-reserve) + 10px);
+  left: 2.6%;
+  width: min(38cqw, 820px);
+  pointer-events: none;
+  transform: translate3d(0, calc(-1 * var(--subtitle-extra, 0px)), 0);
+  transition: transform 320ms ease;
+}
+
+.stack-slot {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  transition: transform 460ms cubic-bezier(0.2, 0.8, 0.2, 1);
   will-change: transform;
 }
 
-.danmaku-item b {
-  color: var(--silver);
-}
-
-.danmaku-item.sender-ai b {
-  color: var(--mint-light);
-}
-
-@keyframes danmaku-travel {
-  from { transform: translateX(0); }
-  to { transform: translateX(calc(-100vw - 100%)); }
+.stack-item {
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.3em 0.72em 0.34em;
+  border-radius: 0.85em;
+  background: rgba(6, 9, 14, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.045);
+  color: #f5f0e8;
+  font-size: var(--danmaku-font);
+  font-weight: 600;
+  line-height: 1.34;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  overflow-wrap: anywhere;
+  will-change: transform, opacity;
 }
 
 .danmaku-dock {
@@ -2028,8 +2106,7 @@ body::after {
   background: rgba(78, 129, 112, 0.05);
 }
 
-.message-item.sender-ai strong,
-.danmaku-item.sender-ai b {
+.message-item.sender-ai strong {
   color: #a8d4c5;
 }
 
@@ -2717,4 +2794,23 @@ footer {
   .cinema-page:not(:has(.room-state.active, .room-state.archived)):not(:has(.cinema-workspace.sidebar-open)) .library-section.collapsed .library-body {
     flex: 0 0 auto;
   }
+}
+
+/* 字号按钮（S / M / L），跟弹幕开关一个样子 */
+.danmaku-size {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0.44rem 0.66rem;
+  border: 1px solid rgba(199, 216, 236, 0.16);
+  border-radius: 999px;
+  background: rgba(235, 241, 249, 0.03);
+  color: var(--silver-muted, #b7c1ce);
+  font-size: 0.68rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.danmaku-size:hover {
+  border-color: rgba(132, 184, 220, 0.42);
+  color: var(--silver, #edf1f7);
 }

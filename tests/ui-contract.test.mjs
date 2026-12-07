@@ -301,3 +301,26 @@ test('cinema presentation uses a low-glare moonlight film palette', async () => 
   assert.match(css, /\.message-item\.sender-ai p\s*\{[\s\S]*?color:\s*#8fb2cc;/);
   assert.match(css, /\.media-card strong\s*\{[\s\S]*?background:\s*linear-gradient\(90deg, #aebcca 0%, #8ca9bd 56%, #8f8aa3 100%\)/);
 });
+
+test('on-screen words: side stack by default, GPU-only motion, our own large subtitles above the controls', async () => {
+  const [html, css, app] = await Promise.all([
+    read('public/index.html'),
+    read('public/styles.css'),
+    read('public/app.js')
+  ]);
+
+  assert.match(html, /id="subtitleOverlay"/);
+  assert.match(html, /id="danmakuStack"/);
+  assert.match(html, /id="danmakuSizeButton"/);
+  assert.match(app, /const DANMAKU_DISPLAY_MODE = 'stack';/);
+  assert.match(app, /owc-danmaku-size/);
+  assert.match(app, /translate3d\(\$\{layerWidth\}px/);
+  assert.match(app, /element\.track\.mode = 'hidden'/);
+  assert.match(app, /addEventListener\('cuechange', renderSubtitleOverlay\)/);
+  assert.match(app, /if \(incoming\.length \|\| roomChanged \|\| countChanged\) renderRoomState\(\);/);
+  assert.doesNotMatch(css, /@keyframes danmaku-travel/);
+  assert.match(css, /--subtitle-font:\s*calc\(clamp\(28px, 3cqw, 56px\)/);
+  assert.match(css, /--danmaku-font:\s*calc\(clamp\(22px, 2\.2cqw, 40px\)/);
+  assert.match(css, /\.subtitle-overlay\s*\{[\s\S]*?bottom:\s*var\(--controls-safe\);/);
+  assert.match(css, /\.stack-slot\s*\{[\s\S]*?will-change:\s*transform;/);
+});
