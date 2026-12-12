@@ -16,6 +16,9 @@
    断了再跑会跳过已经写好的分钟（续跑）；传话筒出错会重试。
 
 提示词定死：只写这一分钟里看得见听得见的；不许用它对这部电影的了解（它认得片子，会剧透、会评论）。
+
+认人（12/7 起，默认开）：消化前 castref 备好演员表、每位演员一张照片、台词词表；每一分钟都连照片一起问，
+提示词要它只在确定时写角色名，拿不准写“看不清是谁”。片子没有字幕轨时，transcribe 用 Scribe 带词表听写。
 """
 import json
 import math
@@ -28,7 +31,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import castref
 import common as C
+import transcribe
 
 SENSORY = os.environ.get("NOX_SENSORY_BIN") or os.path.expanduser("~/Nox-Sensory/.venv/bin/cove-sensory-mcp")
 MODEL = os.environ.get("NOX_SENSE_MODEL") or "gemini-flash-latest"
@@ -63,7 +68,7 @@ PROMPT = """你在帮一位正在看电影的观众逐分钟做记录。你看�
 
 规则（必须遵守）：
 1. 只写这一分钟里看得见、听得见的东西。不要使用你对这部电影的任何了解：不提这一分钟以外的剧情，不解释人物动机或事件意义，不评价表演、镜头、配乐好坏。
-2. 认人：用下面演员表里的角色名（不写演员名）。拿不准就写“不确定”，或用外貌描述（如“戴眼镜的中年男人”）。
+2. 认人：{who}只在你确定是谁时写演员表里的角色名（不写演员名）；拿不准就写“看不清是谁”，可以加外貌描述（如“看不清是谁，戴眼镜的中年男人”）。不要靠台词、剧情或站位去猜人；两个长得有点像的人，宁可写看不清，也别认反。
 3. beats：按时间先后，一个镜头或一个动作节拍写一条——剪切、镜头运动变了、人物进出画、明显的动作，都单起一条（一分钟通常 5–15 条）。每条：
    - t：这一拍开始的秒数，精确到秒；
    - picture：25 个汉字以内，谁、在做什么，带景别或镜头运动（如“推近 Kay 的脸”“切到 Fritz 低头”“全景，众人围桌站着”）；
@@ -80,14 +85,17 @@ PROMPT = """你在帮一位正在看电影的观众逐分钟做记录。你看�
 {subs}"""
 
 
-def build_prompt(start_ms, end_ms, cast, hints, cues, chunk_t0_ms=None):
+WHO_PHOTOS = "视频前面附了主要演员的参照照片，按五官、脸型、发际线对照着认（照片和片中的年龄、发型、胡子可能不同）。"
+
+
+def build_prompt(start_ms, end_ms, cast, hints, cues, chunk_t0_ms=None, photos=False):
     if chunk_t0_ms is None:
         chunk_t0_ms = start_ms - start_ms % (CHUNK_MIN * 60000)
     s0 = (start_ms - chunk_t0_ms) // 1000
     rel = [f"[{(c['start_ms'] - chunk_t0_ms) // 1000}s] {c['text']}" for c in cues
            if c["start_ms"] < end_ms and c["end_ms"] > start_ms]
     return PROMPT.format(
-        a=C.clock(start_ms), b=C.clock(end_ms), c0=C.clock(chunk_t0_ms),
+        a=C.clock(start_ms), b=C.clock(end_ms), c0=C.clock(chunk_t0_ms), who=WHO_PHOTOS if photos else "",
         s0=s0, s1=s0 + max(1, (end_ms - start_ms) // 1000),
         cast="\n".join(f"- {r}={a}" if a else f"- {r}" for r, a in cast) or "（没有）",
         hints=("字幕里的说话人标注（仅供参考）：" + "、".join(hints[:20]) + "\n") if hints else "",
@@ -166,7 +174,7 @@ _uploaded = set()
 _locks_guard = threading.Lock()
 
 
-def sense(prompt, clip, tmp_dir):
+def sense(prompt, clip, tmp_dir, refs_file=None):
     """把一段视频（连声音）和提示词交给会看会听的模型，返回模型回的文字。
 
     clip = {"proxy": 小样片路径, "start_s": 在小样片里从第几秒开始, "dur_s": 多长}
@@ -175,6 +183,7 @@ def sense(prompt, clip, tmp_dir):
     """
     del tmp_dir
     proxy = clip["proxy"]
+    clip = {**clip, "refs": refs_file}
     with _locks_guard:
         lock = _upload_locks.setdefault(proxy, threading.Lock())
     if proxy in _uploaded:
@@ -188,7 +197,8 @@ def sense(prompt, clip, tmp_dir):
 def _ask(prompt, clip):
     r = subprocess.run([SENSORY, "ask", clip["proxy"], "--json",
                         "--start", f"{clip['start_s']:.3f}", "--end", f"{clip['start_s'] + clip['dur_s']:.3f}",
-                        "--temperature", "0.2", "--model", MODEL],
+                        "--temperature", "0.2", "--model", MODEL]
+                       + (["--refs", clip["refs"]] if clip.get("refs") else []),
                        input=prompt, capture_output=True, text=True, timeout=900,
                        env={**os.environ, "NOX_RELAY_KEY": os.environ.get("NOX_RELAY_KEY") or "nox-relay-placeholder"})
     if r.returncode != 0:
@@ -267,8 +277,14 @@ def _media_offline(media_key, base):
 
 
 def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, workers=4, cutters=2,
-        retries=4, base=None, redo=False):
-    """redo=True：已经做过的分钟也重做（画面、声音、节拍重写），关键帧沿用旧的、不再回去拉片子。"""
+        retries=4, base=None, redo=False, cast_photos=True, scribe="auto", film=None, terms="",
+        refresh_cast=False):
+    """redo=True：已经做过的分钟也重做（画面、声音、节拍重写），关键帧沿用旧的、不再回去拉片子。
+
+    cast_photos（默认开）：消化前从维基备演员照片，每一分钟都连照片一起给 Gemini（castref.py）。
+    scribe：auto = 影院里没有字幕轨就用 Scribe 听写（带词表）；on = 这次涉及的段重新听写；off = 不听写。
+    film：维基上找片子用的名字或 Q 号（片名对不上时给）；terms：额外的词表，逗号隔开。
+    """
     media = _media_offline(media_key, base)
     mid = media["id"]
     ddir = C.digest_dir(mid)
@@ -287,8 +303,6 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
         with open(cast_path, encoding="utf-8") as f:
             cast_text = f.read()
     cast = parse_cast(cast_text)
-    if not cast:
-        log("没给演员表（--cast / --cast-file），人名只能靠字幕里的说话人标注猜。")
 
     meta_path = os.path.join(ddir, "meta.json")
     meta = {}
@@ -301,7 +315,40 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
             json.dump(meta, f, ensure_ascii=False, indent=1)
     dur = meta["duration_ms"]
 
+    # 认人的底：演员表（没给就从维基凑）、演员照片、台词词表
+    ref = {"cast": [], "keyterms": []}
+    try:
+        ref = castref.prepare(ddir, meta.get("title") or media_key, cast, film_hint=film,
+                              extra_terms=[t.strip() for t in re.split(r"[,，;；]", terms or "") if t.strip()],
+                              refresh=refresh_cast, photos=cast_photos, log=log)
+    except Exception as e:  # noqa: BLE001 —— 备不出来也照样消化
+        log(f"认人的底没备好（{type(e).__name__}: {e}），照旧只用文字演员表。")
+    if not cast and ref.get("cast"):
+        cast = [(c["role"], c["actor"]) for c in ref["cast"]]
+        with open(cast_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(f"{r}={a}" for r, a in cast) + "\n")
+    if not cast:
+        log("没有演员表（--cast / --cast-file，维基上也没凑出来），人名只能靠字幕里的说话人标注猜。")
+    refs_file = None
+    spec = castref.refs_spec(ref) if cast_photos else {"refs": []}
+    if spec["refs"]:
+        refs_file = os.path.join(ddir, "cast_refs.json")
+        with open(refs_file, "w", encoding="utf-8") as f:
+            json.dump(spec, f, ensure_ascii=False, indent=1)
+        log(f"演员照片 {len(spec['refs'])} 张，每一分钟都带上。")
+
     cues = C.load_cues(mid, base, media)
+    use_scribe = scribe == "on" or (scribe == "auto" and (meta.get("subs_source") == "scribe" or not cues))
+    scr = None
+    if use_scribe:
+        scr = transcribe.Scribe(ddir, CHUNK_MIN * 60000, keyterms=ref.get("keyterms") or [], redo=scribe == "on",
+                                log=log, title=meta.get("title") or "")
+        cues = []
+        if meta.get("subs_source") != "scribe":
+            meta["subs_source"] = "scribe"
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=1)
+        log(f"台词用 Scribe 听写（词表 {len(scr.keyterms)} 个：{'、'.join(scr.keyterms[:12])}…）")
     hints = C.speakers(cues)
     total_min = math.ceil(dur / 60000)
     last = total_min if to_min is None else min(total_min, int(to_min))
@@ -340,13 +387,20 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
             stats["fail"] += 1
             return
         chunk_t0 = c * CHUNK_MIN * 60000
-        prompt = build_prompt(start, end, cast, hints, cues, chunk_t0)
+        chunk_cues = cues
+        if scr:
+            try:
+                chunk_cues = scr.cues(c, proxy)
+            except Exception as e:  # noqa: BLE001 —— 听写不成，这一分钟就不带台词
+                log(f"{C.clock(start)} 台词没听写出来：{str(e)[:200]}")
+                chunk_cues = []
+        prompt = build_prompt(start, end, cast, hints, chunk_cues, chunk_t0, photos=bool(refs_file))
         clip = {"proxy": proxy, "start_s": (m - c * CHUNK_MIN) * 60, "dur_s": (end - start) / 1000}
         t = time.time()
         reply, err = None, None
         for attempt in range(retries + 1):
             try:
-                reply = parse_reply(sense(prompt, clip, tmp_root))
+                reply = parse_reply(sense(prompt, clip, tmp_root, refs_file))
                 break
             except (OSError, TimeoutError, subprocess.TimeoutExpired) as e:
                 err = f"模型没应：{type(e).__name__}"
@@ -407,6 +461,8 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     os.replace(out_path + ".tmp", out_path)
+    if scr:
+        log(f"台词并好了：subs.vtt {scr.write_vtt()} 句")
     took = time.time() - t_all
     log(f"完了：{stats['ok']} 分钟好了，{stats['fail']} 分钟没做成；总共 {took / 60:.1f} 分钟"
         f"（模型平均每分钟 {stats['sec'] / max(1, stats['ok']):.1f}s）。消化包：{ddir}")

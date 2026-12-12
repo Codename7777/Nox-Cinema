@@ -4,8 +4,10 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import castref  # noqa: E402
 import common as C  # noqa: E402
 import digest  # noqa: E402
+import transcribe  # noqa: E402
 from feed import Feeder, split  # noqa: E402
 
 CUES = [{"start_ms": s * 1000, "end_ms": s * 1000 + 2000, "text": f"line{s}"} for s in range(5, 600, 10)]
@@ -193,6 +195,31 @@ class Bits(unittest.TestCase):
         # 模型从这一分钟开头算起的（12 秒）：补上起点
         beats, _ = digest.film_beats({"beats": [{"t": 12, "picture": "x"}], "key_second": 999}, 1_800_000, 2_040_000, 2_100_000)
         self.assertEqual(beats[0]["t_ms"], 2_052_000)
+
+
+class CastAndWords(unittest.TestCase):
+    def test_prompt_with_photos_asks_for_unsure(self):
+        p = digest.build_prompt(60_000, 120_000, digest.parse_cast("司徒宝=古天乐"), [], [], photos=True)
+        self.assertIn("参照照片", p)
+        self.assertIn("看不清是谁", p)
+        self.assertNotIn("参照照片", digest.build_prompt(60_000, 120_000, [], [], []))
+
+    def test_role_names_for_keyterms(self):
+        cast = [{"role": "司徒宝（Sze-to Bo，前柔道冠军，酒吧老板）", "actor": "古天乐"},
+                {"role": "Mona 的经纪人", "actor": "陈小春"}, {"role": "Kong（李江，柔道高手）", "actor": "梁家辉"}]
+        terms = castref.keyterms(cast, "致敬《姿三四郎》", extra=["琛哥"], llm_terms=["阿正", "x"])
+        self.assertEqual(terms, ["琛哥", "司徒宝", "Sze-to Bo", "Kong", "李江", "阿正", "姿三四郎"])
+
+    def test_scribe_words_to_cues(self):
+        w = [{"type": "audio_event", "text": "[笑]", "start": 1.0, "end": 1.5, "speaker_id": "speaker_0"},
+             {"type": "word", "text": "我做", "start": 2.0, "end": 2.4, "speaker_id": "speaker_0"},
+             {"type": "word", "text": "姿三四郎。", "start": 2.4, "end": 3.0, "speaker_id": "speaker_0"},
+             {"type": "spacing", "text": " ", "start": 3.0, "end": 3.1, "speaker_id": "speaker_0"},
+             {"type": "word", "text": "好", "start": 3.2, "end": 3.4, "speaker_id": "speaker_1"}]
+        cues = transcribe.words_to_cues(w, offset_ms=600_000)
+        self.assertEqual([(c["start_ms"], c["text"]) for c in cues],
+                         [(601_000, "[笑]"), (602_000, "[S1] 我做姿三四郎。"), (603_200, "[S2] 好")])
+        self.assertEqual(C.parse_vtt(transcribe.vtt(cues))[1]["text"], "[S1] 我做姿三四郎。")
 
 
 if __name__ == "__main__":
