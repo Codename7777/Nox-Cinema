@@ -20,6 +20,7 @@
 认人（12/7 起，默认开）：消化前 castref 备好演员表、每位演员一张照片、台词词表；每一分钟都连照片一起问，
 提示词要它只在确定时写角色名，拿不准写“看不清是谁”。片子没有字幕轨时，transcribe 用 Scribe 带词表听写。
 """
+import fcntl
 import json
 import math
 import os
@@ -52,7 +53,8 @@ def log(*a):
 def parse_cast(text):
     """'Kay Graham=Meryl Streep; Ben Bradlee=Tom Hanks' 或一行一个 → [(角色, 演员)]。"""
     out = []
-    for part in re.split(r"[;\n；]+", text or ""):
+    text = "\n".join(x for x in (text or "").splitlines() if not x.strip().startswith("#"))   # 注释行整行不要
+    for part in re.split(r"[;\n；]+", text):
         part = part.strip()
         if not part or part.startswith("#"):
             continue
@@ -276,9 +278,24 @@ def _media_offline(media_key, base):
         return {"id": media_key, "title": meta.get("title")}
 
 
-def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, workers=4, cutters=2,
-        retries=4, base=None, redo=False, cast_photos=True, scribe="auto", film=None, terms="",
-        refresh_cast=False):
+def run(*args, **kwargs):
+    """一次只消化一部：和影院按钮那头（digestd.py）共用 digest.lock，别人在做就等它做完。"""
+    os.makedirs(C.STATE_DIR, exist_ok=True)
+    with open(os.path.join(C.STATE_DIR, "digest.lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("另一部正在消化（影院按钮或者另一个 cinema digest），等它做完……")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return _run(*args, **kwargs)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, workers=4, cutters=2,
+         retries=4, base=None, redo=False, cast_photos=True, scribe="auto", film=None, terms="",
+         refresh_cast=False):
     """redo=True：已经做过的分钟也重做（画面、声音、节拍重写），关键帧沿用旧的、不再回去拉片子。
 
     cast_photos（默认开）：消化前从维基备演员照片，每一分钟都连照片一起给 Gemini（castref.py）。
@@ -325,8 +342,9 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
         log(f"认人的底没备好（{type(e).__name__}: {e}），照旧只用文字演员表。")
     if not cast and ref.get("cast"):
         cast = [(c["role"], c["actor"]) for c in ref["cast"]]
-        with open(cast_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(f"{r}={a}" for r, a in cast) + "\n")
+        castref.write_cast(ddir, cast, None if ref.get("sure") else (ref.get("reason") or "拿不准是不是这部"))
+        log(f"演员表存进 {cast_path}，词表存进 {os.path.join(ddir, 'terms.txt')}，都可以改。"
+            + ("" if ref.get("sure") else f"拿不准片子对不对（{ref.get('reason')}），看一眼。"))
     if not cast:
         log("没有演员表（--cast / --cast-file，维基上也没凑出来），人名只能靠字幕里的说话人标注猜。")
     refs_file = None
@@ -350,7 +368,7 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
                 json.dump(meta, f, ensure_ascii=False, indent=1)
         log(f"台词用 Scribe 听写（词表 {len(scr.keyterms)} 个：{'、'.join(scr.keyterms[:12])}…）")
     hints = C.speakers(cues)
-    total_min = math.ceil(dur / 60000)
+    total_min = minutes_of(dur)
     last = total_min if to_min is None else min(total_min, int(to_min))
     old_rows = {row["start_ms"]: row for row in C.load_minutes(mid)}
     done = set() if redo else set(old_rows)
@@ -469,11 +487,16 @@ def run(media_key, cast_text="", cast_file=None, from_min=0, to_min=None, worker
     return 0 if stats["fail"] == 0 else 1
 
 
+def minutes_of(dur_ms):
+    """片长几分钟。最后不到 2 秒的零头不算一分钟（10:00.4 的片子不去消化那 0.4 秒，消化不出东西还报失败）。"""
+    return max(1, math.ceil((dur_ms - 2000) / 60000))
+
+
 def status(media_id):
     rows = C.load_minutes(media_id)
     meta_path = os.path.join(C.digest_dir(media_id), "meta.json")
     total = None
     if os.path.exists(meta_path):
         with open(meta_path, encoding="utf-8") as f:
-            total = math.ceil(json.load(f)["duration_ms"] / 60000)
+            total = minutes_of(json.load(f)["duration_ms"])
     return len(rows), total

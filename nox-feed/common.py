@@ -184,6 +184,10 @@ def speakers(cues):
 
 def subtitle_track(media):
     tracks = media.get("subtitleTracks") or []
+    chosen = (media.get("noxDigest") or {}).get("dialogueTrackId")   # 12/11 起她在 Prepare for AI viewing 里挑的那条
+    for t in tracks:
+        if chosen and t["id"] == chosen:
+            return t
     pkg = ((media.get("aiPackage") or {}).get("dialogueTrack") or {}).get("sourceTrack") or {}
     for t in tracks:
         if pkg.get("id") and t["id"] == pkg["id"]:

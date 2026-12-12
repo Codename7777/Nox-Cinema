@@ -9,6 +9,11 @@
                                           演员照片、台词词表默认都备（castref.py / transcribe.py）
     cinema feed start|stop|status|run     放映时把看过的几分钟递进门铃
 
+没给演员表时 digest 自己从维基凑（片名＋文件名里的年份；原文名＋中文名），演员表、词表存进消化包的
+cast.txt / terms.txt，可以改，下次就用改过的。
+影院里的「Prepare for AI viewing」按钮走 digestd.py（systemd --user：nox-cinema-digest）：她点了排队，
+家里一次消化一部，进度显示在按钮上，做完按门铃。
+
 影院：OPEN_WATCH_CINEMA_URL（默认 http://127.0.0.1:24182，顺着隧道到她 Mac）。
 各命令的细节看 digest.py / feed.py 开头。
 """

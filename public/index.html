@@ -238,7 +238,29 @@
         <fieldset class="ai-subtitle-options" id="aiSubtitleOptions"></fieldset>
         <div class="ai-subtitle-actions">
           <button class="room-button" id="aiSubtitleCancel" type="submit" value="cancel">Cancel</button>
-          <button class="room-button ai-subtitle-confirm" id="aiSubtitleConfirm" type="submit" value="confirm">Prepare AI package</button>
+          <button class="room-button ai-subtitle-confirm" id="aiSubtitleConfirm" type="submit" value="confirm">Prepare for AI viewing</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 12/11：维基上对不准是哪部片子时，请她看一眼找到的演员表（角色=演员，一行一个） -->
+    <dialog class="ai-subtitle-dialog cast-check-dialog" id="castCheckDialog" aria-labelledby="castCheckTitle">
+      <form method="dialog" class="ai-subtitle-form cast-check-form">
+        <p class="eyebrow">CAST CHECK</p>
+        <h2 id="castCheckTitle">Is this the right film?</h2>
+        <p class="ai-subtitle-help" id="castCheckHelp"></p>
+        <label class="cast-check-field">
+          <span>Film found</span>
+          <input id="castCheckFilm" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. Cure 1997">
+        </label>
+        <label class="cast-check-field cast-check-list">
+          <span>Cast · one per line · role=actor</span>
+          <textarea id="castCheckText" rows="9" spellcheck="false"></textarea>
+        </label>
+        <div class="ai-subtitle-actions">
+          <button class="room-button" type="submit" value="cancel">Later</button>
+          <button class="room-button" type="submit" value="relookup" id="castCheckRelookup">Look up again</button>
+          <button class="room-button ai-subtitle-confirm" type="submit" value="confirm">Use this cast</button>
         </div>
       </form>
     </dialog>

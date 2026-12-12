@@ -155,6 +155,10 @@ const playbackRepairOptions = document.querySelector('#playbackRepairOptions');
 const playbackRepairConfirm = document.querySelector('#playbackRepairConfirm');
 const aiSubtitleDialog = document.querySelector('#aiSubtitleDialog');
 const aiSubtitleDialogTitle = document.querySelector('#aiSubtitleDialogTitle');
+const castCheckDialog = document.querySelector('#castCheckDialog');
+const castCheckHelp = document.querySelector('#castCheckHelp');
+const castCheckFilm = document.querySelector('#castCheckFilm');
+const castCheckText = document.querySelector('#castCheckText');
 const aiSubtitleOptions = document.querySelector('#aiSubtitleOptions');
 const quickComposer = document.querySelector('#quickComposer');
 const quickMessageInput = document.querySelector('#quickMessageInput');
@@ -792,42 +796,62 @@ function compatibilityBadgeStatus(item) {
     : item.compatibilityStatus || 'unchecked';
 }
 
-function aiPackageLabel(item) {
-  const aiPackage = item.aiPackage;
-  if (!aiPackage) return 'AI package not prepared';
-  if (aiPackage.status === 'ready') {
-    const mode = aiPackage.aiReadiness?.experienceMode;
-    if (mode === 'visual_only') return 'AI ready · visual only';
-    if (mode === 'dialogue_only') return 'AI ready · dialogue only';
-    return 'AI package ready';
+// 12/11：「Prepare for AI viewing」走家里的消化（cinema digest，见 src/nox-digest.mjs、nox-feed/digestd.py）。
+// 旧的 AI package（给 MCP 用的观察包）没人用了，按钮不再做它。
+function digestOf(item) {
+  return item?.noxDigest || { state: 'idle' };
+}
+
+function digestMinutes(digest) {
+  const done = Number(digest.done) || 0;
+  const total = Number(digest.total) || 0;
+  return total ? `${Math.min(done, total)}/${total} min` : `${done} min`;
+}
+
+function digestButtonLabel(item) {
+  const digest = digestOf(item);
+  switch (digest.state) {
+    case 'queued': return digest.queuePosition > 1 ? `Queued · #${digest.queuePosition}` : 'Queued';
+    case 'preparing': return 'Finding the cast…';
+    case 'confirm': return 'Check the cast';
+    case 'digesting': return `AI preparing · ${digestMinutes(digest)}`;
+    case 'done': return 'AI ready · prepare again';
+    case 'failed': return 'Try AI preparation again';
+    default: return 'Prepare for AI viewing';
   }
-  if (aiPackage.status === 'running') {
-    return `AI preparing · ${Math.round(aiPackage.progress?.percent || 0)}%`;
+}
+
+function digestNote(item) {
+  const digest = digestOf(item);
+  const pkg = digest.package;
+  const home = digestHomeOnline ? '' : ' Home is not connected right now; it starts as soon as it is.';
+  switch (digest.state) {
+    case 'queued':
+      return (digest.queuePosition > 1 || digestHomeBusy
+        ? 'Waiting for the film ahead of it. Only one is prepared at a time.'
+        : 'Queued. Home picks it up within a minute.') + home;
+    case 'preparing':
+      return digest.reason || 'Looking up the cast on Wikipedia.';
+    case 'confirm':
+      return `Not sure this is the right film (${digest.reason || 'several matches'}). Tap the button to check the cast.`;
+    case 'digesting':
+      return `Watching minute by minute: ${digestMinutes(digest)}. About 20–25 minutes for a whole film; keep this Mac awake and the cinema open.`;
+    case 'done':
+      return digest.castSummary ? `Ready. Cast: ${digest.castSummary}` : `Ready${pkg?.total ? ` · ${pkg.done}/${pkg.total} min` : ''}.`;
+    case 'failed':
+      return `Failed: ${digest.reason || 'unknown reason'}`;
+    default:
+      return pkg?.done ? `Partly prepared · ${pkg.done}/${pkg.total || '?'} min. Press to continue.` : 'Not prepared for AI viewing yet.';
   }
-  if (aiPackage.status === 'failed' || aiPackage.status === 'error') return 'AI preparation failed';
-  return 'AI package pending';
 }
 
 function aiExperienceWarning(item) {
-  const aiPackage = item?.aiPackage || null;
-  if (!aiPackage) {
-    return 'AI preparation has not been run. The room can still open, but AI will not receive an indexed visual or dialogue track.';
+  const digest = digestOf(item);
+  if (digest.state === 'done') return null;
+  if (digest.state === 'digesting' || digest.state === 'queued' || digest.state === 'preparing') {
+    return 'AI preparation is still running. The room can still open, but AI will only see the minutes prepared so far.';
   }
-  if (aiPackage.status !== 'ready') {
-    return 'The AI package is not complete. The room can still open, but AI context may be missing or unavailable.';
-  }
-
-  const mode = aiPackage.aiReadiness?.experienceMode || 'raw';
-  if (mode === 'visual_only') {
-    return 'Visual analysis is ready, but timed dialogue is missing. AI can follow scenes and actions, but may misunderstand names, relationships, and plot.';
-  }
-  if (mode === 'dialogue_only') {
-    return 'Timed dialogue is ready, but visual analysis is missing. AI can read the conversation, but cannot follow actions, framing, or visual clues.';
-  }
-  if (mode !== 'complete') {
-    return 'This AI package is incomplete. The room can still open, but the viewing experience may be limited.';
-  }
-  return null;
+  return 'This film has not been prepared for AI viewing. The room can still open, but AI will be watching without notes.';
 }
 
 function confirmAiExperience(item) {
@@ -1368,34 +1392,107 @@ async function pollAiPreparation(jobId, button, statusText) {
   }
 }
 
+function checkCast(item) {
+  const digest = digestOf(item);
+  castCheckHelp.textContent = `${item.title}: ${digest.reason || 'not sure which film this is'}. `
+    + 'Fix the film name (add the year) and look up again, or correct the cast below and use it.';
+  castCheckFilm.value = digest.film || item.title;
+  castCheckText.value = digest.castText || '';
+  return new Promise((resolve) => {
+    castCheckDialog.addEventListener('close', () => resolve(castCheckDialog.returnValue), { once: true });
+    castCheckDialog.showModal();
+  });
+}
+
 async function prepareAiMedia(item, button, statusText) {
+  const digest = digestOf(item);
+  const showError = (error) => {
+    console.error(error);
+    statusText.textContent = error.message;
+    statusText.hidden = false;
+    statusText.classList.add('error');
+  };
+  if (digest.state === 'confirm') {
+    const choice = await checkCast(item);
+    if (choice !== 'confirm' && choice !== 'relookup') return;
+    try {
+      await fetchJson(`/api/digest/${item.id}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify(choice === 'relookup'
+          ? { filmHint: castCheckFilm.value.trim() || item.title }
+          : { castText: castCheckText.value })
+      });
+    } catch (error) {
+      showError(error);
+    }
+    await refreshDigest();
+    return;
+  }
+  if (digest.state === 'queued') {
+    if (!window.confirm(`Take “${item.title}” out of the queue?`)) return;
+    try {
+      await fetchJson(`/api/digest/${item.id}/cancel`, { method: 'POST' });
+    } catch (error) {
+      showError(error);
+    }
+    await refreshDigest();
+    return;
+  }
+  if (['preparing', 'digesting'].includes(digest.state)) return;
+  const redo = digest.state === 'done';
+  if (redo && !window.confirm(`“${item.title}” is already prepared. Prepare it again from the start? (About 20–25 minutes.)`)) return;
+
   await discoverEmbeddedSubtitles(item);
   const dialogueTrackId = await chooseAiDialogueTrack(item);
   if (dialogueTrackId === undefined) return;
 
-  const selectedTrack = (item.subtitleTracks || []).find((track) => track.id === dialogueTrackId) || null;
   button.disabled = true;
-  button.textContent = 'Starting AI preparation…';
-  statusText.hidden = false;
+  statusText.hidden = true;
   statusText.classList.remove('error');
-  statusText.textContent = selectedTrack
-    ? `Preparing visual analysis with ${subtitleOptionLabel(selectedTrack)} as the AI dialogue track.`
-    : 'No timed subtitle track was found. The AI package will prepare visual analysis only.';
-
   try {
-    const payload = await fetchJson(`/api/media/${item.id}/prepare-ai`, {
+    await fetchJson(`/api/digest/${item.id}/start`, {
       method: 'POST',
-      body: JSON.stringify(dialogueTrackId ? { dialogueTrackId } : {})
+      body: JSON.stringify({ redo, ...(dialogueTrackId ? { dialogueTrackId } : {}) })
     });
-    await pollAiPreparation(payload.job.id, button, statusText);
+  } catch (error) {
+    showError(error);
+  }
+  await refreshDigest();
+}
+
+let digestHomeOnline = true;
+let digestHomeBusy = false;
+let digestTimer = null;
+
+function paintDigest(card, item) {
+  const parts = card?._digest;
+  if (!parts) return;
+  const digest = digestOf(item);
+  parts.button.textContent = digestButtonLabel(item);
+  parts.button.disabled = ['preparing', 'digesting'].includes(digest.state);
+  parts.button.classList.toggle('digest-confirm', digest.state === 'confirm');
+  parts.button.title = digest.state === 'queued' ? 'Click to take it out of the queue.' : '';
+  const note = digestNote(item);
+  parts.note.textContent = note;
+  parts.note.classList.toggle('warning', ['confirm', 'failed'].includes(digest.state));
+}
+
+async function refreshDigest() {
+  clearTimeout(digestTimer);
+  let busy = false;
+  try {
+    const summary = await fetchJson('/api/digest');
+    digestHomeOnline = Boolean(summary.workerOnline);
+    digestHomeBusy = Boolean(summary.homeBusy);
+    for (const item of currentItems) {
+      item.noxDigest = summary.items?.[item.id] || { state: 'idle' };
+      busy ||= ['queued', 'preparing', 'digesting'].includes(item.noxDigest.state);
+      paintDigest(mediaGrid.querySelector(`[data-media-id="${item.id}"]`), item);
+    }
   } catch (error) {
     console.error(error);
-    button.disabled = false;
-    button.textContent = 'Try AI preparation again';
-    statusText.textContent = error.message;
-    statusText.hidden = false;
-    statusText.classList.add('error');
   }
+  digestTimer = setTimeout(refreshDigest, busy ? 4000 : 20000);
 }
 
 function resetDeletedMediaState(mediaId) {
@@ -1557,18 +1654,13 @@ function renderMedia(items) {
     const aiButton = document.createElement('button');
     aiButton.type = 'button';
     aiButton.className = 'prepare-button ai-prepare-button';
-    aiButton.textContent = item.aiPackage?.status === 'ready'
-      ? aiPackageLabel(item)
-      : 'Prepare for AI viewing';
-    aiButton.disabled = item.aiPackage?.status === 'ready' || item.aiPackage?.status === 'running';
-    aiButton.addEventListener('click', () => prepareAiMedia(item, aiButton, statusText));
+    aiButton.addEventListener('click', () => prepareAiMedia(currentItems.find((x) => x.id === item.id) || item, aiButton, statusText));
     actionButtons.append(aiButton);
 
     const aiStatus = document.createElement('p');
-    const aiWarning = aiExperienceWarning(item);
     aiStatus.className = 'ai-package-note';
-    aiStatus.classList.toggle('warning', Boolean(aiWarning));
-    aiStatus.textContent = aiWarning || aiPackageLabel(item);
+    card._digest = { button: aiButton, note: aiStatus };
+    paintDigest(card, item);
 
     actionArea.append(actionButtons, aiStatus, statusText);
     card.append(actionArea);
@@ -2511,3 +2603,4 @@ if ('ResizeObserver' in window) {
 syncLibraryBrowseHeight();
 await refreshLibrary();
 await refreshRooms();
+void refreshDigest();

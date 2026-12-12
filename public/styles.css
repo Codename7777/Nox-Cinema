@@ -2164,6 +2164,51 @@ video {
   color: var(--gold-bright);
 }
 
+/* 12/11 演员表确认 */
+.cast-check-form {
+  grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
+}
+
+.cast-check-field {
+  display: grid;
+  gap: 0.35rem;
+  min-height: 0;
+  color: var(--mute);
+  font-size: 0.85rem;
+  letter-spacing: 0.04em;
+}
+
+.cast-check-field input,
+.cast-check-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.6rem 0.75rem;
+  border: 0.6px solid var(--hair2);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.98rem;
+  line-height: 1.45;
+  letter-spacing: normal;
+}
+
+.cast-check-field textarea {
+  min-height: 8rem;
+  resize: vertical;
+}
+
+.cast-check-field input:focus,
+.cast-check-field textarea:focus {
+  outline: none;
+  border-color: var(--gold);
+}
+
+.ai-prepare-button.digest-confirm {
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
 /* ---------- footer ---------- */
 footer {
   width: var(--content-width);

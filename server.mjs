@@ -39,6 +39,7 @@ import {
 import { runObservationPrecompute } from './src/observation-precompute-runner.mjs';
 import { readObservationTrackWindow } from './src/observation-track-reader.mjs';
 import { readSpoilerGatedStoryboardFrame } from './src/storyboard-frame.mjs';
+import { createDigestStore } from './src/nox-digest.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_ROOT = resolve(ROOT, 'public');
@@ -71,6 +72,7 @@ await Promise.all([
   mkdir(AI_PACKAGES_ROOT, { recursive: true })
 ]);
 const database = openDatabase(DATABASE_PATH);
+const digestStore = createDigestStore(resolve(LOCAL_DATA_ROOT, 'nox-digest.json'));
 let mediaById = new Map();
 const compatibilityJobs = new Map();
 const aiPreparationJobs = new Map();
@@ -148,7 +150,8 @@ function publicMediaItem(item) {
     ...item,
     streamUrl: `/api/media/${item.id}/stream`,
     subtitleTracks,
-    aiPackage: source?.aiPackage || null
+    aiPackage: source?.aiPackage || null,
+    noxDigest: digestStore.view(item.id)
   };
 }
 
@@ -1079,6 +1082,58 @@ const server = http.createServer(async (request, response) => {
       }
       await streamMedia(request, response, item);
       return;
+    }
+
+    // ---------- 12/11 消化（家里的 cinema digest）：见 src/nox-digest.mjs ----------
+    if (pathname.startsWith('/api/digest')) {
+      const fail = (error) => sendJson(response, error.statusCode || 400, { error: error.message });
+      if (request.method === 'GET' && pathname === '/api/digest') {
+        sendJson(response, 200, digestStore.summary());
+        return;
+      }
+      if (request.method === 'POST' && pathname === '/api/digest/worker/claim') {
+        const body = await readJsonBody(request);
+        const job = digestStore.claim(body);
+        const item = job ? mediaById.get(job.mediaId) : null;
+        sendJson(response, 200, { job, media: item ? publicMediaItem(item) : null });
+        return;
+      }
+      const reportMatch = /^\/api\/digest\/worker\/report\/([a-f0-9]{24})$/.exec(pathname);
+      if (request.method === 'POST' && reportMatch) {
+        try {
+          sendJson(response, 200, { digest: digestStore.report(reportMatch[1], await readJsonBody(request)) });
+        } catch (error) { fail(error); }
+        return;
+      }
+      const actionMatch = /^\/api\/digest\/([a-f0-9]{24})\/(start|confirm|cancel)$/.exec(pathname);
+      if (request.method === 'POST' && actionMatch) {
+        const [, mediaId, action] = actionMatch;
+        const item = mediaById.get(mediaId);
+        if (!item) {
+          sendJson(response, 404, { error: 'Media not found. Rescan the folder and try again.' });
+          return;
+        }
+        const body = await readJsonBody(request);
+        try {
+          let digest;
+          if (action === 'start') {
+            const tracks = new Set((item.subtitleTracks || []).map((track) => track.id));
+            const dialogueTrackId = body.dialogueTrackId && tracks.has(body.dialogueTrackId) ? body.dialogueTrackId : null;
+            digest = digestStore.start(item, {
+              redo: Boolean(body.redo),
+              dialogueTrackId,
+              fromMin: readIntegerValue(body.fromMin, 'fromMin', null, { min: 0, max: 100000 }),
+              toMin: readIntegerValue(body.toMin, 'toMin', null, { min: 1, max: 100000 })
+            });
+          } else if (action === 'confirm') {
+            digest = digestStore.confirm(mediaId, { castText: body.castText, filmHint: body.filmHint });
+          } else {
+            digest = digestStore.cancel(mediaId);
+          }
+          sendJson(response, action === 'start' ? 202 : 200, { digest });
+        } catch (error) { fail(error); }
+        return;
+      }
     }
 
     if (request.method === 'GET' && await serveStatic(pathname, response)) return;

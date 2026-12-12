@@ -1,0 +1,14 @@
+[Unit]
+Description=Nox 电影院：影院里点 Prepare for AI viewing → 家里排队消化（cinema digest），做完按门铃（nox-feed/digestd.py）
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Nox-Cinema/nox-feed
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/Nox-Cinema/nox-feed/digestd.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
